@@ -8,14 +8,14 @@ Zero external dependencies · 100% offline · All builds under 300 KB.
 
 | Platform | Variant | File | Size |
 |---|---|---|---|
-| **Windows** | Material 3 Expressive GUI | `dist/MaterialSpeed.exe` | ~184 KB |
-| **Windows** | Pure-C CLI / Interactive TUI | `dist/windows/materialspeed-cli.exe` | ~145 KB |
-| **Linux** | Universal CLI / TUI (`x86_64` + `aarch64` + `armv7`) | `dist/linux/materialspeed-linux` | ~197 KB |
-| **Android** | Material 3 Expressive App (APK v2/v3) | `dist/android/MaterialSpeed-android.apk` | ~57 KB |
-| **OpenWrt 25.12+** | LuCI + Server (universal `noarch` `.apk`) | `dist/openwrt/luci-app-materialspeed-1.0.0-r1.apk` | ~281 KB |
-| **OpenWrt 25.12+** | CLI / TUI Server only (universal `noarch` `.apk`) | `dist/openwrt/materialspeed-1.0.0-r1.apk` | ~277 KB |
-| **OpenWrt 21–24** | LuCI + Server (universal `all` `.ipk`) | `dist/openwrt/luci-app-materialspeed_1.0.0-1_all.ipk` | ~281 KB |
-| **OpenWrt 21–24** | CLI / TUI Server only (universal `all` `.ipk`) | `dist/openwrt/materialspeed_1.0.0-1_all.ipk` | ~277 KB |
+| **Windows** | Material 3 Expressive GUI | `MaterialSpeed.exe` | ~184 KB |
+| **Windows** | Pure-C CLI / Interactive TUI | `materialspeed-cli.exe` | ~145 KB |
+| **Linux** | Universal CLI / TUI (`x86_64` + `aarch64` + `armv7`) | `materialspeed-linux` | ~197 KB |
+| **Android** | Material 3 Expressive App (APK v2/v3) | `MaterialSpeed-android.apk` | ~57 KB |
+| **OpenWrt 25.12+** | LuCI + Server (universal `noarch` `.apk`) | `luci-app-materialspeed-1.0.0-r1.apk` | ~281 KB |
+| **OpenWrt 25.12+** | CLI / TUI Server only (universal `noarch` `.apk`) | `materialspeed-1.0.0-r1.apk` | ~277 KB |
+| **OpenWrt 21–24** | LuCI + Server (universal `all` `.ipk`) | `luci-app-materialspeed_1.0.0-1_all.ipk` | ~281 KB |
+| **OpenWrt 21–24** | CLI / TUI Server only (universal `all` `.ipk`) | `materialspeed_1.0.0-1_all.ipk` | ~277 KB |
 
 ## Features
 
