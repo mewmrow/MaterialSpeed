@@ -384,7 +384,7 @@ namespace MaterialSpeed
                                 ? ("Windows \u00B7 " + _hostname)
                                 : Config.ServerBadge.Trim();
                             string json = string.Format(
-                                "{{\"name\":\"MaterialSpeed\",\"version\":\"1.0\",\"platform\":\"Windows\",\"hostname\":\"{0}\",\"bind\":\"{1}\",\"port\":{2},\"palette\":\"{3}\",\"title\":\"{4}\",\"badge\":\"{5}\",\"defaultUnit\":\"{6}\",\"streams\":{7},\"duration\":{8},\"dlChunkMb\":{9}}}",
+                                "{{\"name\":\"MaterialSpeed\",\"version\":\"1.0.1\",\"platform\":\"Windows\",\"hostname\":\"{0}\",\"bind\":\"{1}\",\"port\":{2},\"palette\":\"{3}\",\"title\":\"{4}\",\"badge\":\"{5}\",\"defaultUnit\":\"{6}\",\"streams\":{7},\"duration\":{8},\"dlChunkMb\":{9}}}",
                                 EscapeJson(_hostname), EscapeJson(BindIp), Port,
                                 EscapeJson(Config.Palette), EscapeJson(title), EscapeJson(badge),
                                 EscapeJson(Config.DefaultUnit),

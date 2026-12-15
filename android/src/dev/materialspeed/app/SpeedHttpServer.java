@@ -286,7 +286,7 @@ public final class SpeedHttpServer {
                         ? ("Android \u00B7 " + deviceName)
                         : config.serverBadge.trim();
                     String json = String.format(Locale.US,
-                        "{\"name\":\"MaterialSpeed\",\"version\":\"1.0\",\"platform\":\"Android\",\"hostname\":\"%s\",\"bind\":\"%s\",\"port\":%d,\"palette\":\"%s\",\"title\":\"%s\",\"badge\":\"%s\",\"defaultUnit\":\"%s\",\"streams\":%d,\"duration\":%d,\"dlChunkMb\":%d}",
+                        "{\"name\":\"MaterialSpeed\",\"version\":\"1.0.1\",\"platform\":\"Android\",\"hostname\":\"%s\",\"bind\":\"%s\",\"port\":%d,\"palette\":\"%s\",\"title\":\"%s\",\"badge\":\"%s\",\"defaultUnit\":\"%s\",\"streams\":%d,\"duration\":%d,\"dlChunkMb\":%d}",
                         esc(deviceName), esc(bindIp), port, esc(config.palette), esc(title), esc(badge),
                         esc(config.defaultUnit), config.streams, config.duration, config.dlChunkMb);
                     sendSimple(out, 200, "OK", "application/json; charset=utf-8", json.getBytes(StandardCharsets.UTF_8), keepAlive);
