@@ -1,0 +1,45 @@
+#!/bin/sh
+
+. /lib/functions.sh
+
+get_target_host() {
+	local bind
+	bind="$(uci -q get materialspeed.main.bind)"
+	if [ -z "$bind" ] || [ "$bind" = "0.0.0.0" ]; then
+		echo "127.0.0.1"
+	else
+		echo "$bind"
+	fi
+}
+
+get_port() {
+	local port
+	port="$(uci -q get materialspeed.main.port)"
+	echo "${port:-8989}"
+}
+
+case "$1" in
+	list)
+		echo '{ "status": {}, "clear_results": {} }'
+		;;
+	call)
+		case "$2" in
+			status)
+				host="$(get_target_host)"
+				port="$(get_port)"
+				out="$(uclient-fetch -q -T 2 -O - "http://${host}:${port}/api/stats" 2>/dev/null)"
+				if [ -n "$out" ]; then
+					echo "$out"
+				else
+					echo "{\"running\":false,\"bind\":\"$(uci -q get materialspeed.main.bind || echo 0.0.0.0)\",\"port\":${port},\"activeConnections\":0,\"totalTxBytes\":0,\"totalRxBytes\":0,\"txMbps\":0,\"rxMbps\":0,\"recentTests\":[]}"
+				fi
+				;;
+			clear_results)
+				host="$(get_target_host)"
+				port="$(get_port)"
+				uclient-fetch -q -T 2 --post-data='' -O /dev/null "http://${host}:${port}/api/results/clear" 2>/dev/null
+				echo '{ "ok": true }'
+				;;
+		esac
+		;;
+esac

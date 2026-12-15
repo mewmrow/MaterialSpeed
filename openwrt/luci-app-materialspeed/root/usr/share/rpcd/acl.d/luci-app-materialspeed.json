@@ -1,0 +1,18 @@
+{
+	"luci-app-materialspeed": {
+		"description": "Grant access to MaterialSpeed server configuration and status",
+		"read": {
+			"ubus": {
+				"luci.materialspeed": [ "status" ],
+				"network.interface": [ "dump" ]
+			},
+			"uci": [ "materialspeed" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.materialspeed": [ "clear_results" ]
+			},
+			"uci": [ "materialspeed" ]
+		}
+	}
+}

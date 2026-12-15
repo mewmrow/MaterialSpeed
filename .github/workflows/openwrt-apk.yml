@@ -1,0 +1,46 @@
+name: Build OpenWrt 25.12 APK Packages
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'core/**'
+      - 'web/**'
+      - 'openwrt/**'
+
+jobs:
+  build-openwrt-apk:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: mediatek/filogic
+            arch: aarch64_cortex-a53
+          - target: rockchip/armv8
+            arch: aarch64_generic
+          - target: x86/64
+            arch: x86_64
+          - target: ramips/mt7621
+            arch: mipsel_24kc
+          - target: ipq40xx/generic
+            arch: arm_cortex-a7_neon-vfpv4
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build .apk with OpenWrt 25.12 SDK
+        uses: openwrt/gh-action-sdk@v7
+        env:
+          ARCH: ${{ matrix.arch }}
+          SDK_PATH: https://downloads.openwrt.org/releases/25.12.0/targets/${{ matrix.target }}/
+          FEEDNAME: materialspeed
+          NO_DEFAULT_FEEDS: false
+        with:
+          package: materialspeed luci-app-materialspeed
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-25.12-${{ matrix.arch }}
+          path: bin/packages/**/*.apk

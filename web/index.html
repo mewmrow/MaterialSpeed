@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-palette="violet">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>MaterialSpeed</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- Minimal M3 Expressive Top App Bar -->
+    <header class="top-bar">
+      <div class="brand">
+        <div class="brand-emblem" aria-hidden="true">
+          <svg viewBox="0 0 48 48" class="emblem-shape">
+            <path d="M24 2C27.1 2 29.5 4.4 32.3 5.5C35.1 6.6 38.4 6 40.5 8.2C42.7 10.3 42.1 13.6 43.2 16.4C44.3 19.2 46.7 21.6 46.7 24.7C46.7 27.8 44.3 30.2 43.2 33C42.1 35.8 42.7 39.1 40.5 41.2C38.4 43.4 35.1 42.8 32.3 43.9C29.5 45 27.1 47.4 24 47.4C20.9 47.4 18.5 45 15.7 43.9C12.9 42.8 9.6 43.4 7.5 41.2C5.3 39.1 5.9 35.8 4.8 33C3.7 30.2 1.3 27.8 1.3 24.7C1.3 21.6 3.7 19.2 4.8 16.4C5.9 13.6 5.3 10.3 7.5 8.2C9.6 6 12.9 6.6 15.7 5.5C18.5 4.4 20.9 2 24 2Z"/>
+          </svg>
+          <svg viewBox="0 0 24 24" class="emblem-glyph">
+            <path d="M13 2L4.5 13.5h6.2L9.5 22l9.8-12h-6.1L13 2z"/>
+          </svg>
+        </div>
+        <div class="brand-meta">
+          <h1 class="brand-name">MaterialSpeed</h1>
+          <span class="host-chip" id="hostChip">Connecting...</span>
+        </div>
+      </div>
+
+      <div class="segmented" role="group" aria-label="Speed unit">
+        <button type="button" class="seg-item active" data-unit="mbps">Mbps</button>
+        <button type="button" class="seg-item" data-unit="mbs">MB/s</button>
+      </div>
+    </header>
+
+    <!-- Main M3 Expressive Bento Grid -->
+    <main class="bento">
+      <!-- Hero Speedometer Surface -->
+      <section class="hero" id="heroCard" data-phase="idle">
+        <div class="hero-bar">
+          <div class="phase-chip" id="phaseChip">
+            <span class="phase-dot"></span>
+            <span id="phaseLabel">Ready</span>
+          </div>
+          <span class="meta-chip" id="configChip">8 streams · 10s</span>
+        </div>
+
+        <div class="gauge-wrap">
+          <svg class="gauge-svg" viewBox="0 0 320 264" aria-hidden="true">
+            <path id="gaugeTrack" class="gauge-track" fill="none" stroke-linecap="round"/>
+            <path id="gaugeArc" class="gauge-arc" fill="none" stroke-linecap="round"/>
+            <g id="gaugeTicks" class="gauge-ticks"></g>
+          </svg>
+
+          <div class="readout">
+            <div class="readout-value" id="liveValue">0.0</div>
+            <div class="readout-unit" id="liveUnit">Mbps</div>
+          </div>
+        </div>
+
+        <!-- M3 Expressive Wavy Linear Progress Indicator -->
+        <div class="wavy-wrap" aria-hidden="true">
+          <canvas id="wavyCanvas" height="24"></canvas>
+        </div>
+
+        <!-- Clean Expressive Throughput Graph -->
+        <div class="graph-surface">
+          <canvas id="sparkCanvas" height="76"></canvas>
+        </div>
+
+        <!-- M3 Expressive Morphing FAB / Pill CTA -->
+        <div class="cta-row">
+          <button type="button" class="cta-btn" id="startBtn">
+            <span class="cta-icon" id="ctaIcon">
+              <svg viewBox="0 0 24 24"><path d="M8 5.14v14.72a1 1 0 0 0 1.53.85l11.24-7.36a1 1 0 0 0 0-1.7L9.53 4.29A1 1 0 0 0 8 5.14z"/></svg>
+            </span>
+            <span id="ctaLabel">Start</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- 4 M3 Expressive Metric Cards -->
+      <section class="metrics">
+        <!-- Download -->
+        <article class="m-card m-wide" id="cardDownload">
+          <div class="m-head">
+            <div class="m-badge badge-scallop tone-primary" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M12 3a1 1 0 0 1 1 1v10.59l3.3-3.3a1 1 0 1 1 1.4 1.42l-5 5a1 1 0 0 1-1.4 0l-5-5a1 1 0 1 1 1.4-1.42l3.3 3.3V4a1 1 0 0 1 1-1zM5 19a1 1 0 0 1 1-1h12a1 1 0 1 1 0 2H6a1 1 0 0 1-1-1z"/></svg>
+            </div>
+            <span class="m-title">Download</span>
+            <span class="m-pill" id="altDownload">—</span>
+          </div>
+          <div class="m-val-line">
+            <span class="m-val" id="valDownload">—</span>
+            <span class="m-unit unit-dyn">Mbps</span>
+          </div>
+        </article>
+
+        <!-- Upload -->
+        <article class="m-card m-wide" id="cardUpload">
+          <div class="m-head">
+            <div class="m-badge badge-squircle tone-tertiary" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M12 21a1 1 0 0 1-1-1V9.41l-3.3 3.3a1 1 0 0 1-1.4-1.42l5-5a1 1 0 0 1 1.4 0l5 5a1 1 0 0 1-1.4 1.42L13 9.41V20a1 1 0 0 1-1 1zM5 5a1 1 0 0 1 1-1h12a1 1 0 1 1 0 2H6a1 1 0 0 1-1-1z"/></svg>
+            </div>
+            <span class="m-title">Upload</span>
+            <span class="m-pill" id="altUpload">—</span>
+          </div>
+          <div class="m-val-line">
+            <span class="m-val" id="valUpload">—</span>
+            <span class="m-unit unit-dyn">Mbps</span>
+          </div>
+        </article>
+
+        <!-- Ping -->
+        <article class="m-card" id="cardPing">
+          <div class="m-head">
+            <div class="m-badge badge-clover tone-secondary" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 18a8 8 0 1 1 8-8 8 8 0 0 1-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67V7z"/></svg>
+            </div>
+            <span class="m-title">Ping</span>
+          </div>
+          <div class="m-val-line">
+            <span class="m-val" id="valPing">—</span>
+            <span class="m-unit">ms</span>
+          </div>
+        </article>
+
+        <!-- Jitter (strictly ms only, zero subtitles) -->
+        <article class="m-card" id="cardJitter">
+          <div class="m-head">
+            <div class="m-badge badge-pill tone-secondary" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M3 12h3l2.2-6.5a1 1 0 0 1 1.9.04L13.1 17l2.1-5H21a1 1 0 1 1 0 2h-4.4l-2.8 6.6a1 1 0 0 1-1.9-.12L9.1 9.4 7.4 14H3a1 1 0 1 1 0-2z"/></svg>
+            </div>
+            <span class="m-title">Jitter</span>
+          </div>
+          <div class="m-val-line">
+            <span class="m-val" id="valJitter">—</span>
+            <span class="m-unit">ms</span>
+          </div>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

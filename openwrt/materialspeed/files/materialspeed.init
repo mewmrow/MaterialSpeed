@@ -1,0 +1,60 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/bin/materialspeed
+CONF=/var/run/materialspeed.conf
+
+write_conf() {
+	local bind port palette title badge unit streams duration chunk
+	config_get bind main bind '0.0.0.0'
+	config_get port main port '8989'
+	config_get palette main palette 'violet'
+	config_get title main title 'MaterialSpeed'
+	config_get badge main badge ''
+	config_get unit main default_unit 'mbps'
+	config_get streams main streams '8'
+	config_get duration main duration '10'
+	config_get chunk main dl_chunk_mb '32'
+
+	cat > "$CONF" <<EOF
+bind=$bind
+port=$port
+palette=$palette
+title=$title
+badge=$badge
+unit=$unit
+streams=$streams
+duration=$duration
+chunk=$chunk
+platform=OpenWrt
+EOF
+}
+
+start_service() {
+	config_load materialspeed
+	local enabled
+	config_get_bool enabled main enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+
+	write_conf
+
+	procd_open_instance materialspeed
+	procd_set_param command "$PROG" -c "$CONF" -q
+	procd_set_param file /etc/config/materialspeed
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+reload_service() {
+	stop
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger "materialspeed"
+}

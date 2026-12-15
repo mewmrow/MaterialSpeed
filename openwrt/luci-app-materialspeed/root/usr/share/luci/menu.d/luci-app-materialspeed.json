@@ -1,0 +1,14 @@
+{
+	"admin/services/materialspeed": {
+		"title": "MaterialSpeed",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "materialspeed/main"
+		},
+		"depends": {
+			"acl": [ "luci-app-materialspeed" ],
+			"uci": { "materialspeed": true }
+		}
+	}
+}
