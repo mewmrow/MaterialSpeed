@@ -55,9 +55,9 @@ public final class SpeedHttpServer {
         public volatile int dlChunkMb = 32;
     }
 
-    private static final int RAND_SIZE = 1024 * 1024;
-    private static final int IO_CHUNK = 64 * 1024;
-    private static final long MAX_DL = 256L * 1024 * 1024;
+    private static final int RAND_SIZE = 2 * 1024 * 1024;
+    private static final int IO_CHUNK = 256 * 1024;
+    private static final long MAX_DL = 1024L * 1024 * 1024;
 
     private final byte[] randBuf = new byte[RAND_SIZE];
     private final byte[] indexHtml, stylesCss, appJs, faviconSvg;

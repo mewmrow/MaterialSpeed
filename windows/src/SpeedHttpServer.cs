@@ -111,8 +111,9 @@ namespace MaterialSpeed
     public class SpeedHttpServer : IDisposable
     {
         private const int RandomBufferSize = 4 * 1024 * 1024;
-        private const int IoChunkSize = 128 * 1024;
-        private const long MaxDownloadBytes = 256L * 1024 * 1024;
+        private const int IoChunkSize = 512 * 1024;
+        private const long MaxDownloadBytes = 1024L * 1024 * 1024;
+        private const int StatsFlushBytes = 4 * 1024 * 1024;
 
         private readonly byte[] _randomPayload;
         private readonly byte[] _indexHtml;
@@ -228,6 +229,7 @@ namespace MaterialSpeed
 
             var listener = new TcpListener(addr, port);
             listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            TryEnableLoopbackFastPath(listener.Server);
             listener.Start(256);
 
             _listener = listener;
@@ -265,6 +267,16 @@ namespace MaterialSpeed
             }
         }
 
+        private static void TryEnableLoopbackFastPath(Socket s)
+        {
+            try
+            {
+                // SIO_LOOPBACK_FAST_PATH = 0x98000010
+                s.IOControl(unchecked((int)0x98000010), BitConverter.GetBytes(1), null);
+            }
+            catch { }
+        }
+
         private void HandleClient(TcpClient client, CancellationToken token)
         {
             Interlocked.Increment(ref _activeConnections);
@@ -275,8 +287,9 @@ namespace MaterialSpeed
                 if (ep != null) remoteIp = ep.Address.ToString();
 
                 client.NoDelay = true;
-                client.SendBufferSize = 256 * 1024;
-                client.ReceiveBufferSize = 256 * 1024;
+                client.SendBufferSize = 2 * 1024 * 1024;
+                client.ReceiveBufferSize = 2 * 1024 * 1024;
+                TryEnableLoopbackFastPath(client.Client);
                 client.SendTimeout = 15000;
                 client.ReceiveTimeout = 15000;
 
@@ -461,14 +474,27 @@ namespace MaterialSpeed
 
                             long rem = size;
                             int off = 0;
-                            while (rem > 0 && !token.IsCancellationRequested)
+                            long pendingTx = 0;
+                            try
                             {
-                                int toWrite = (int)Math.Min(IoChunkSize, rem);
-                                if (off + toWrite > _randomPayload.Length) off = 0;
-                                stream.Write(_randomPayload, off, toWrite);
-                                Interlocked.Add(ref _totalTxBytes, toWrite);
-                                rem -= toWrite;
-                                off += toWrite;
+                                while (rem > 0 && !token.IsCancellationRequested)
+                                {
+                                    int toWrite = (int)Math.Min(IoChunkSize, rem);
+                                    if (off + toWrite > _randomPayload.Length) off = 0;
+                                    stream.Write(_randomPayload, off, toWrite);
+                                    pendingTx += toWrite;
+                                    if (pendingTx >= StatsFlushBytes)
+                                    {
+                                        Interlocked.Add(ref _totalTxBytes, pendingTx);
+                                        pendingTx = 0;
+                                    }
+                                    rem -= toWrite;
+                                    off += toWrite;
+                                }
+                            }
+                            finally
+                            {
+                                if (pendingTx > 0) Interlocked.Add(ref _totalTxBytes, pendingTx);
                             }
                             if (!keepAlive) return;
                             continue;
@@ -501,14 +527,27 @@ namespace MaterialSpeed
                                     Interlocked.Add(ref _totalRxBytes, take);
                                 }
                                 long rem = contentLength - received;
-                                while (rem > 0 && !token.IsCancellationRequested)
+                                long pendingRx = 0;
+                                try
                                 {
-                                    int want = (int)Math.Min(discardBuf.Length, rem);
-                                    int n = stream.Read(discardBuf, 0, want);
-                                    if (n <= 0) return;
-                                    received += n;
-                                    rem -= n;
-                                    Interlocked.Add(ref _totalRxBytes, n);
+                                    while (rem > 0 && !token.IsCancellationRequested)
+                                    {
+                                        int want = (int)Math.Min(discardBuf.Length, rem);
+                                        int n = stream.Read(discardBuf, 0, want);
+                                        if (n <= 0) return;
+                                        received += n;
+                                        rem -= n;
+                                        pendingRx += n;
+                                        if (pendingRx >= StatsFlushBytes)
+                                        {
+                                            Interlocked.Add(ref _totalRxBytes, pendingRx);
+                                            pendingRx = 0;
+                                        }
+                                    }
+                                }
+                                finally
+                                {
+                                    if (pendingRx > 0) Interlocked.Add(ref _totalRxBytes, pendingRx);
                                 }
                             }
                             sw.Stop();

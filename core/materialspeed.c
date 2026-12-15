@@ -57,9 +57,17 @@
 #include "web_assets.h"
 
 #define MS_VERSION          "1.0"
-#define MS_RAND_BUF_SIZE    (1024 * 1024)       /* 1 MB uncompressible buffer (router-friendly) */
-#define MS_IO_CHUNK         (64 * 1024)         /* 64 KB socket chunk */
-#define MS_MAX_DL_BYTES     (256LL * 1024 * 1024)
+#ifdef MS_PLATFORM_OPENWRT
+  #define MS_RAND_BUF_SIZE  (1024 * 1024)       /* 1 MB router-friendly buffer */
+  #define MS_IO_CHUNK       (128 * 1024)
+  #define MS_SOCK_BUF       (512 * 1024)
+#else
+  #define MS_RAND_BUF_SIZE  (4 * 1024 * 1024)   /* 4 MB high-throughput buffer */
+  #define MS_IO_CHUNK       (512 * 1024)
+  #define MS_SOCK_BUF       (2 * 1024 * 1024)
+#endif
+#define MS_STATS_FLUSH      (4 * 1024 * 1024)
+#define MS_MAX_DL_BYTES     (1024LL * 1024 * 1024)
 #define MS_MAX_RESULTS      30
 
 #ifndef MS_PLATFORM_NAME
@@ -382,15 +390,26 @@ static int64_t ms_drain_chunked(ms_sock_t sock, uint8_t *hbuf, int hcap, int *of
     return total;
 }
 
+static void ms_enable_fast_loopback(ms_sock_t s) {
+#ifdef _WIN32
+    int on = 1;
+    DWORD out = 0;
+    WSAIoctl(s, 0x98000010UL /* SIO_LOOPBACK_FAST_PATH */, &on, sizeof(on), NULL, 0, &out, NULL, NULL);
+#else
+    (void)s;
+#endif
+}
+
 /* ---------- CLIENT HANDLER ---------- */
 static void ms_handle_client_impl(ms_sock_t sock, const char *remote_ip) {
     ms_inc_conns();
 
     int one = 1;
-    int buf_sz = 256 * 1024;
+    int buf_sz = MS_SOCK_BUF;
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
     setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (const char *)&buf_sz, sizeof(buf_sz));
     setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (const char *)&buf_sz, sizeof(buf_sz));
+    ms_enable_fast_loopback(sock);
 #ifdef _WIN32
     DWORD tv = 15000;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
@@ -628,14 +647,23 @@ static void ms_handle_client_impl(ms_sock_t sock, const char *remote_ip) {
 
             int64_t rem = sz;
             size_t off = 0;
+            int64_t pending_tx = 0;
             while (rem > 0 && !g_stop) {
                 size_t chunk = (rem > MS_IO_CHUNK) ? MS_IO_CHUNK : (size_t)rem;
                 if (off + chunk > MS_RAND_BUF_SIZE) off = 0;
-                if (ms_send_all(sock, g_rand_buf + off, chunk) < 0) goto done;
-                ms_add_tx((int64_t)chunk);
+                if (ms_send_all(sock, g_rand_buf + off, chunk) < 0) {
+                    if (pending_tx > 0) ms_add_tx(pending_tx);
+                    goto done;
+                }
+                pending_tx += (int64_t)chunk;
+                if (pending_tx >= MS_STATS_FLUSH) {
+                    ms_add_tx(pending_tx);
+                    pending_tx = 0;
+                }
                 rem -= (int64_t)chunk;
                 off += chunk;
             }
+            if (pending_tx > 0) ms_add_tx(pending_tx);
             if (!keep_alive) goto done;
             continue;
         }
@@ -662,14 +690,23 @@ static void ms_handle_client_impl(ms_sock_t sock, const char *remote_ip) {
                     ms_add_rx(take);
                 }
                 int64_t rem = content_len - received;
+                int64_t pending_rx = 0;
                 while (rem > 0 && !g_stop) {
                     int want = (rem > MS_IO_CHUNK) ? MS_IO_CHUNK : (int)rem;
                     int n = (int)recv(sock, (char *)dbuf, want, 0);
-                    if (n <= 0) goto done;
+                    if (n <= 0) {
+                        if (pending_rx > 0) ms_add_rx(pending_rx);
+                        goto done;
+                    }
                     received += n;
                     rem -= n;
-                    ms_add_rx(n);
+                    pending_rx += n;
+                    if (pending_rx >= MS_STATS_FLUSH) {
+                        ms_add_rx(pending_rx);
+                        pending_rx = 0;
+                    }
                 }
+                if (pending_rx > 0) ms_add_rx(pending_rx);
             }
             uint64_t dt = ms_now_ms() - t0;
             char resp[128];
@@ -768,6 +805,7 @@ static ms_sock_t ms_open_listener(const char *bind_ip, int port) {
     if (s == MS_INVALID_SOCK) return MS_INVALID_SOCK;
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+    ms_enable_fast_loopback(s);
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));

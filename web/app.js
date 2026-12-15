@@ -18,7 +18,8 @@
     sparkPoints: [],
     results: { ping: null, jitter: null, dlMbps: null, ulMbps: null },
     abortCtrl: null,
-    activeXhrs: []
+    activeXhrs: [],
+    activeWorkers: []
   };
 
   const $ = (id) => document.getElementById(id);
@@ -361,6 +362,141 @@
     refreshMetrics();
   }
 
+  // ---------- MULTI-CORE INLINE WEB WORKERS (eliminates single-thread JS/IPC bottleneck) ----------
+  let dlWorkerUrl = null;
+  let ulWorkerUrl = null;
+
+  function getDlWorkerUrl() {
+    if (dlWorkerUrl) return dlWorkerUrl;
+    const code = `
+      let stopped = false;
+      let ctrl = null;
+      self.onmessage = async (e) => {
+        if (e.data === 'stop') {
+          stopped = true;
+          if (ctrl) try { ctrl.abort(); } catch {}
+          return;
+        }
+        const { origin, chunkBytes, id } = e.data;
+        ctrl = new AbortController();
+        let pending = 0;
+        let lastPost = performance.now();
+        let seq = 0;
+        const flush = (force) => {
+          const now = performance.now();
+          if (pending > 0 && (force || now - lastPost >= 50)) {
+            self.postMessage(pending);
+            pending = 0;
+            lastPost = now;
+          }
+        };
+        while (!stopped) {
+          try {
+            const res = await fetch(origin + '/api/download?size=' + chunkBytes + '&s=' + id + '&q=' + (seq++) + '&r=' + Math.random(), {
+              cache: 'no-store',
+              signal: ctrl.signal
+            });
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            const reader = res.body.getReader();
+            while (!stopped) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) {
+                pending += value.byteLength;
+                flush(false);
+              }
+            }
+            flush(true);
+            try { await reader.cancel(); } catch {}
+          } catch {
+            flush(true);
+            if (stopped) break;
+            await new Promise((r) => setTimeout(r, 50));
+          }
+        }
+        flush(true);
+      };
+    `;
+    dlWorkerUrl = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+    return dlWorkerUrl;
+  }
+
+  function getUlWorkerUrl() {
+    if (ulWorkerUrl) return ulWorkerUrl;
+    const code = `
+      let stopped = false;
+      let curXhr = null;
+      let ulBlob = null;
+      function makeBlob(totalMb) {
+        if (ulBlob) return ulBlob;
+        const unit = new Uint8Array(4 * 1024 * 1024);
+        const seed = new Uint8Array(65536);
+        if (self.crypto && crypto.getRandomValues) crypto.getRandomValues(seed);
+        else for (let i = 0; i < seed.length; i++) seed[i] = (i * 131 + 17) & 255;
+        for (let off = 0; off < unit.byteLength; off += 65536) {
+          unit.set(seed, off);
+          unit[off] ^= (off >> 16) & 255;
+        }
+        const parts = [];
+        const reps = Math.max(1, Math.round(totalMb / 4));
+        for (let i = 0; i < reps; i++) parts.push(unit);
+        ulBlob = new Blob(parts, { type: 'application/octet-stream' });
+        return ulBlob;
+      }
+      self.onmessage = (e) => {
+        if (e.data === 'stop') {
+          stopped = true;
+          if (curXhr) try { curXhr.abort(); } catch {}
+          return;
+        }
+        const { origin, blobMb } = e.data;
+        const payload = makeBlob(blobMb);
+        let pending = 0;
+        let lastPost = performance.now();
+        const flush = (force) => {
+          const now = performance.now();
+          if (pending > 0 && (force || now - lastPost >= 50)) {
+            self.postMessage(pending);
+            pending = 0;
+            lastPost = now;
+          }
+        };
+        const fire = () => {
+          if (stopped) { flush(true); return; }
+          const xhr = new XMLHttpRequest();
+          curXhr = xhr;
+          let prev = 0;
+          xhr.open('POST', origin + '/api/upload?r=' + Math.random(), true);
+          xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+          xhr.upload.onprogress = (ev) => {
+            if (stopped) return;
+            const d = ev.loaded - prev;
+            if (d > 0) {
+              prev = ev.loaded;
+              pending += d;
+              flush(false);
+            }
+          };
+          xhr.onload = () => { flush(true); if (!stopped) fire(); };
+          xhr.onerror = () => { flush(true); if (!stopped) setTimeout(fire, 60); };
+          xhr.onabort = () => { flush(true); };
+          try { xhr.send(payload); } catch { if (!stopped) setTimeout(fire, 60); }
+        };
+        fire();
+      };
+    `;
+    ulWorkerUrl = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+    return ulWorkerUrl;
+  }
+
+  function killWorkers() {
+    state.activeWorkers.slice().forEach((w) => {
+      try { w.postMessage('stop'); } catch {}
+      try { w.terminate(); } catch {}
+    });
+    state.activeWorkers = [];
+  }
+
   async function runDownload(signal) {
     setPhase('download', 'Download');
     liveUnit.textContent = unitLabel();
@@ -369,7 +505,8 @@
 
     const durationMs = state.duration * 1000;
     const warmupMs = Math.min(1200, durationMs * 0.16);
-    const chunkBytes = state.dlChunkMb * 1024 * 1024;
+    // Request continuous large streams (min 256 MB) so 10-30 Gbps links never churn HTTP headers
+    const chunkBytes = Math.max(state.dlChunkMb, 256) * 1024 * 1024;
     const tStart = performance.now();
     let totalBytes = 0;
     let steadyBytes = 0;
@@ -379,34 +516,51 @@
     const win = [];
 
     const dlAbort = new AbortController();
-    const onAbort = () => dlAbort.abort();
+    const onAbort = () => { dlAbort.abort(); killWorkers(); };
     signal.addEventListener('abort', onAbort);
 
-    const worker = async (id) => {
-      let seq = 0;
-      while (!ended && !dlAbort.signal.aborted) {
-        try {
-          const res = await fetch(`/api/download?size=${chunkBytes}&s=${id}&q=${seq++}&r=${Math.random()}`, {
-            cache: 'no-store',
-            signal: dlAbort.signal
-          });
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          const reader = res.body.getReader();
-          while (!ended && !dlAbort.signal.aborted) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) totalBytes += value.byteLength;
-          }
-          try { await reader.cancel(); } catch {}
-        } catch {
-          if (dlAbort.signal.aborted || ended) break;
-          await sleep(80);
+    let usedWorkers = false;
+    if (typeof Worker !== 'undefined') {
+      try {
+        const url = getDlWorkerUrl();
+        for (let i = 0; i < state.streams; i++) {
+          const w = new Worker(url);
+          w.onmessage = (ev) => { if (!ended && typeof ev.data === 'number') totalBytes += ev.data; };
+          w.postMessage({ origin: location.origin, chunkBytes, id: i });
+          state.activeWorkers.push(w);
         }
+        usedWorkers = true;
+      } catch {
+        killWorkers();
       }
-    };
+    }
 
-    const workers = [];
-    for (let i = 0; i < state.streams; i++) workers.push(worker(i));
+    const fallbackWorkers = [];
+    if (!usedWorkers) {
+      const worker = async (id) => {
+        let seq = 0;
+        while (!ended && !dlAbort.signal.aborted) {
+          try {
+            const res = await fetch(`/api/download?size=${chunkBytes}&s=${id}&q=${seq++}&r=${Math.random()}`, {
+              cache: 'no-store',
+              signal: dlAbort.signal
+            });
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            const reader = res.body.getReader();
+            while (!ended && !dlAbort.signal.aborted) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) totalBytes += value.byteLength;
+            }
+            try { await reader.cancel(); } catch {}
+          } catch {
+            if (dlAbort.signal.aborted || ended) break;
+            await sleep(80);
+          }
+        }
+      };
+      for (let i = 0; i < state.streams; i++) fallbackWorkers.push(worker(i));
+    }
 
     await new Promise((resolve) => {
       const iv = setInterval(() => {
@@ -415,6 +569,7 @@
         if (signal.aborted || el >= durationMs) {
           ended = true;
           dlAbort.abort();
+          killWorkers();
           clearInterval(iv);
           resolve();
           return;
@@ -449,7 +604,7 @@
     });
 
     signal.removeEventListener('abort', onAbort);
-    await Promise.allSettled(workers);
+    if (fallbackWorkers.length) await Promise.allSettled(fallbackWorkers);
 
     if (!signal.aborted) {
       const sSec = (performance.now() - steadyStart) / 1000;
@@ -461,20 +616,19 @@
     }
   }
 
-  let ulBuf = null;
-  function getUploadBuf(size) {
-    if (ulBuf && ulBuf.byteLength === size) return ulBuf;
-    const buf = new Uint8Array(size);
+  let ulBlobFallback = null;
+  function getUploadBlobFallback() {
+    if (ulBlobFallback) return ulBlobFallback;
+    const buf = new Uint8Array(4 * 1024 * 1024);
     const seed = new Uint8Array(65536);
     if (window.crypto && crypto.getRandomValues) crypto.getRandomValues(seed);
     else for (let i = 0; i < seed.length; i++) seed[i] = (i * 131 + 17) & 255;
-    for (let off = 0; off < size; off += 65536) {
-      const len = Math.min(65536, size - off);
-      buf.set(seed.subarray(0, len), off);
+    for (let off = 0; off < buf.byteLength; off += 65536) {
+      buf.set(seed, off);
       buf[off] ^= (off >> 16) & 255;
     }
-    ulBuf = buf;
-    return buf;
+    ulBlobFallback = new Blob([buf, buf, buf, buf, buf, buf, buf, buf], { type: 'application/octet-stream' });
+    return ulBlobFallback;
   }
 
   async function runUpload(signal) {
@@ -486,7 +640,6 @@
 
     const durationMs = state.duration * 1000;
     const warmupMs = Math.min(1400, durationMs * 0.18);
-    const payload = getUploadBuf(4 * 1024 * 1024);
 
     const tStart = performance.now();
     let totalBytes = 0;
@@ -497,38 +650,59 @@
     const win = [];
     state.activeXhrs = [];
 
-    const spawn = () => {
-      if (ended || signal.aborted) return;
-      const xhr = new XMLHttpRequest();
-      let prev = 0;
-      state.activeXhrs.push(xhr);
-      xhr.open('POST', `/api/upload?r=${Math.random()}`, true);
-      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-      xhr.upload.onprogress = (e) => {
-        if (ended || signal.aborted) return;
-        const d = e.loaded - prev;
-        if (d > 0) { totalBytes += d; prev = e.loaded; }
-      };
-      const done = () => {
-        const idx = state.activeXhrs.indexOf(xhr);
-        if (idx >= 0) state.activeXhrs.splice(idx, 1);
-        if (!ended && !signal.aborted) spawn();
-      };
-      xhr.onload = done;
-      xhr.onerror = () => {
-        const idx = state.activeXhrs.indexOf(xhr);
-        if (idx >= 0) state.activeXhrs.splice(idx, 1);
-        if (!ended && !signal.aborted) setTimeout(spawn, 100);
-      };
-      xhr.onabort = () => {
-        const idx = state.activeXhrs.indexOf(xhr);
-        if (idx >= 0) state.activeXhrs.splice(idx, 1);
-      };
-      try { xhr.send(payload); } catch { done(); }
-    };
+    const count = Math.min(state.streams, 6);
+    const onAbort = () => killWorkers();
+    signal.addEventListener('abort', onAbort);
 
-    const count = Math.min(state.streams, 8);
-    for (let i = 0; i < count; i++) spawn();
+    let usedWorkers = false;
+    if (typeof Worker !== 'undefined') {
+      try {
+        const url = getUlWorkerUrl();
+        for (let i = 0; i < count; i++) {
+          const w = new Worker(url);
+          w.onmessage = (ev) => { if (!ended && typeof ev.data === 'number') totalBytes += ev.data; };
+          w.postMessage({ origin: location.origin, blobMb: 32 });
+          state.activeWorkers.push(w);
+        }
+        usedWorkers = true;
+      } catch {
+        killWorkers();
+      }
+    }
+
+    if (!usedWorkers) {
+      const payload = getUploadBlobFallback();
+      const spawn = () => {
+        if (ended || signal.aborted) return;
+        const xhr = new XMLHttpRequest();
+        let prev = 0;
+        state.activeXhrs.push(xhr);
+        xhr.open('POST', `/api/upload?r=${Math.random()}`, true);
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        xhr.upload.onprogress = (e) => {
+          if (ended || signal.aborted) return;
+          const d = e.loaded - prev;
+          if (d > 0) { totalBytes += d; prev = e.loaded; }
+        };
+        const done = () => {
+          const idx = state.activeXhrs.indexOf(xhr);
+          if (idx >= 0) state.activeXhrs.splice(idx, 1);
+          if (!ended && !signal.aborted) spawn();
+        };
+        xhr.onload = done;
+        xhr.onerror = () => {
+          const idx = state.activeXhrs.indexOf(xhr);
+          if (idx >= 0) state.activeXhrs.splice(idx, 1);
+          if (!ended && !signal.aborted) setTimeout(spawn, 80);
+        };
+        xhr.onabort = () => {
+          const idx = state.activeXhrs.indexOf(xhr);
+          if (idx >= 0) state.activeXhrs.splice(idx, 1);
+        };
+        try { xhr.send(payload); } catch { done(); }
+      };
+      for (let i = 0; i < count; i++) spawn();
+    }
 
     await new Promise((resolve) => {
       const iv = setInterval(() => {
@@ -537,6 +711,7 @@
         if (signal.aborted || el >= durationMs) {
           ended = true;
           clearInterval(iv);
+          killWorkers();
           state.activeXhrs.slice().forEach((x) => { try { x.abort(); } catch {} });
           state.activeXhrs = [];
           resolve();
@@ -570,6 +745,8 @@
         refreshMetrics();
       }, 100);
     });
+
+    signal.removeEventListener('abort', onAbort);
 
     if (!signal.aborted) {
       const sSec = (performance.now() - steadyStart) / 1000;
@@ -641,6 +818,7 @@
 
   function stopTest() {
     if (state.abortCtrl) state.abortCtrl.abort();
+    killWorkers();
     state.activeXhrs.slice().forEach((x) => { try { x.abort(); } catch {} });
     state.activeXhrs = [];
     state.running = false;
