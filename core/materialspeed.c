@@ -390,16 +390,6 @@ static int64_t ms_drain_chunked(ms_sock_t sock, uint8_t *hbuf, int hcap, int *of
     return total;
 }
 
-static void ms_enable_fast_loopback(ms_sock_t s) {
-#ifdef _WIN32
-    int on = 1;
-    DWORD out = 0;
-    WSAIoctl(s, 0x98000010UL /* SIO_LOOPBACK_FAST_PATH */, &on, sizeof(on), NULL, 0, &out, NULL, NULL);
-#else
-    (void)s;
-#endif
-}
-
 /* ---------- CLIENT HANDLER ---------- */
 static void ms_handle_client_impl(ms_sock_t sock, const char *remote_ip) {
     ms_inc_conns();
@@ -409,7 +399,6 @@ static void ms_handle_client_impl(ms_sock_t sock, const char *remote_ip) {
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
     setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (const char *)&buf_sz, sizeof(buf_sz));
     setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (const char *)&buf_sz, sizeof(buf_sz));
-    ms_enable_fast_loopback(sock);
 #ifdef _WIN32
     DWORD tv = 15000;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
@@ -805,7 +794,6 @@ static ms_sock_t ms_open_listener(const char *bind_ip, int port) {
     if (s == MS_INVALID_SOCK) return MS_INVALID_SOCK;
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
-    ms_enable_fast_loopback(s);
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));

@@ -229,7 +229,6 @@ namespace MaterialSpeed
 
             var listener = new TcpListener(addr, port);
             listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            TryEnableLoopbackFastPath(listener.Server);
             listener.Start(256);
 
             _listener = listener;
@@ -267,16 +266,6 @@ namespace MaterialSpeed
             }
         }
 
-        private static void TryEnableLoopbackFastPath(Socket s)
-        {
-            try
-            {
-                // SIO_LOOPBACK_FAST_PATH = 0x98000010
-                s.IOControl(unchecked((int)0x98000010), BitConverter.GetBytes(1), null);
-            }
-            catch { }
-        }
-
         private void HandleClient(TcpClient client, CancellationToken token)
         {
             Interlocked.Increment(ref _activeConnections);
@@ -289,7 +278,6 @@ namespace MaterialSpeed
                 client.NoDelay = true;
                 client.SendBufferSize = 2 * 1024 * 1024;
                 client.ReceiveBufferSize = 2 * 1024 * 1024;
-                TryEnableLoopbackFastPath(client.Client);
                 client.SendTimeout = 15000;
                 client.ReceiveTimeout = 15000;
 
