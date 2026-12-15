@@ -7,9 +7,10 @@ $coreDir = $PSScriptRoot
 $binDir = Join-Path $coreDir 'build'
 $distDir = Join-Path $root 'dist'
 $owrtDist = Join-Path $distDir 'openwrt'
+$linuxDist = Join-Path $distDir 'linux'
 $winDist = Join-Path $distDir 'windows'
 
-foreach ($d in @($binDir, $owrtDist, $winDist)) {
+foreach ($d in @($binDir, $owrtDist, $linuxDist, $winDist)) {
     if (!(Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
 }
 
@@ -44,11 +45,18 @@ Build-Target 'arm-linux-musleabihf'  (Join-Path $binDir 'materialspeed-arm_corte
 Build-Target 'mipsel-linux-musleabi' (Join-Path $binDir 'materialspeed-mipsel_24kc')        @('-DMS_PLATFORM_OPENWRT', '-static', '-lpthread')
 Build-Target 'x86_64-linux-musl'     (Join-Path $binDir 'materialspeed-x86_64')             @('-DMS_PLATFORM_OPENWRT', '-static', '-lpthread')
 
+# Build Linux static musl binaries (x86_64 + aarch64 + armv7) into core/build/
+Build-Target 'x86_64-linux-musl'     (Join-Path $binDir 'materialspeed-linux-x86_64')      @('-static', '-lpthread')
+Build-Target 'aarch64-linux-musl'    (Join-Path $binDir 'materialspeed-linux-aarch64')     @('-static', '-lpthread')
+Build-Target 'arm-linux-musleabihf'  (Join-Path $binDir 'materialspeed-linux-arm')         @('-static', '-lpthread')
+
 # Windows CLI / TUI
 Build-Target 'x86_64-windows-gnu'    (Join-Path $winDist 'materialspeed-cli.exe')           @('-lws2_32')
 
-# Clean old raw binaries from dist/openwrt/ so only clean universal packages remain
-Get-ChildItem $owrtDist -File -ErrorAction SilentlyContinue | Remove-Item -Force
+# Clean old raw binaries from dist/openwrt/ & dist/linux/ so only clean universal packages remain
+Get-ChildItem $owrtDist  -File -ErrorAction SilentlyContinue | Remove-Item -Force
+Get-ChildItem $linuxDist -File -ErrorAction SilentlyContinue | Remove-Item -Force
 
-# Pack universal .apk and .ipk (CLI/TUI + standalone LuCI)
+# Pack universal OpenWrt (.apk + .ipk) and universal Linux CLI/TUI executable
 & (Join-Path $root 'openwrt\pack-packages.ps1')
+& (Join-Path $root 'linux\pack-universal.ps1')

@@ -1,6 +1,6 @@
 # MaterialSpeed
 
-Ultra-compact local network speedtest server with an embedded **Material 3 Expressive** web interface for **Windows**, **Android**, and **OpenWrt**.
+Ultra-compact local network speedtest server with an embedded **Material 3 Expressive** web interface for **Windows**, **Linux**, **Android**, and **OpenWrt**.
 
 Zero external dependencies · 100% offline · All builds under 300 KB.
 
@@ -10,6 +10,7 @@ Zero external dependencies · 100% offline · All builds under 300 KB.
 |---|---|---|---|
 | **Windows** | Material 3 Expressive GUI | `dist/MaterialSpeed.exe` | ~184 KB |
 | **Windows** | Pure-C CLI / Interactive TUI | `dist/windows/materialspeed-cli.exe` | ~145 KB |
+| **Linux** | Universal CLI / TUI (`x86_64` + `aarch64` + `armv7`) | `dist/linux/materialspeed-linux` | ~197 KB |
 | **Android** | Material 3 Expressive App (APK v2/v3) | `dist/android/MaterialSpeed-android.apk` | ~57 KB |
 | **OpenWrt 25.12+** | LuCI + Server (universal `noarch` `.apk`) | `dist/openwrt/luci-app-materialspeed-1.0.0-r1.apk` | ~281 KB |
 | **OpenWrt 25.12+** | CLI / TUI Server only (universal `noarch` `.apk`) | `dist/openwrt/materialspeed-1.0.0-r1.apk` | ~277 KB |
@@ -24,6 +25,23 @@ Zero external dependencies · 100% offline · All builds under 300 KB.
   - **Windows & Android**: native Material 3 Expressive server app with QR code, live TX/RX sparkline, test config (streams / duration / chunk), Recent Tests, and Settings sheet (accent color, custom web title & server badge, default unit).
   - **OpenWrt**: native theme-adaptive LuCI view under **Services → MaterialSpeed** (`procd` + UCI + `rpcd`), plus standalone CLI/TUI package.
   - **CLI / TUI**: run `materialspeed --tui` for an interactive terminal dashboard or pass flags (`-b`, `-p`, `--palette`, `--title`, `--badge`, `--streams`, `--duration`, `--chunk`).
+
+## Linux Installation (Universal ARM + x86_64, CLI / TUI)
+
+One self-running file works on `x86_64`, `aarch64` (ARM64), and `armv7` (ARM32) Linux (static musl, zero dependencies):
+
+```sh
+chmod +x materialspeed-linux
+
+# Run interactive TUI directly
+./materialspeed-linux --tui
+
+# Or run headless with flags
+./materialspeed-linux -b 0.0.0.0 -p 8989
+
+# Or install native binary for your arch to /usr/local/bin/materialspeed
+sudo ./materialspeed-linux --install
+```
 
 ## OpenWrt Installation
 
