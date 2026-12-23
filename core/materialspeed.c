@@ -33,6 +33,7 @@
   #define ms_mutex_unlock(m) LeaveCriticalSection(m)
 #else
   #include <arpa/inet.h>
+  #include <dlfcn.h>
   #include <fcntl.h>
   #include <ifaddrs.h>
   #include <net/if.h>
@@ -56,7 +57,7 @@
 
 #include "web_assets.h"
 
-#define MS_VERSION          "1.0.1"
+#define MS_VERSION          "1.0.2"
 #ifdef MS_PLATFORM_OPENWRT
   #define MS_RAND_BUF_SIZE  (1024 * 1024)       /* 1 MB router-friendly buffer */
   #define MS_IO_CHUNK       (128 * 1024)
@@ -95,9 +96,99 @@ typedef struct {
     int  duration;
     int  dl_chunk_mb;
     char config_path[256];
+    char cert_path[512];
+    char key_path[512];
     int  tui_mode;
     int  quiet;
 } ms_config_t;
+
+/* ---------- OPTIONAL RUNTIME TLS (OpenSSL 1.1 / 3.x via dlopen, 0 KB bloat!) ---------- */
+#if !defined(_WIN32) && !defined(MS_NO_TLS)
+  #define MS_HAS_DL_TLS 1
+  #define MS_SSL_FILETYPE_PEM 1
+  typedef struct {
+      void *handle;
+      const void *(*TLS_server_method)(void);
+      void *(*SSL_CTX_new)(const void *);
+      void  (*SSL_CTX_free)(void *);
+      int   (*SSL_CTX_use_certificate_chain_file)(void *, const char *);
+      int   (*SSL_CTX_use_PrivateKey_file)(void *, const char *, int);
+      int   (*SSL_CTX_check_private_key)(const void *);
+      void *(*SSL_new)(void *);
+      void  (*SSL_free)(void *);
+      int   (*SSL_set_fd)(void *, int);
+      int   (*SSL_accept)(void *);
+      int   (*SSL_read)(void *, void *, int);
+      int   (*SSL_write)(void *, const void *, int);
+      int   (*SSL_shutdown)(void *);
+      void *ctx;
+  } ms_tls_t;
+  static ms_tls_t g_tls;
+#endif
+static int g_tls_enabled = 0;
+
+static int ms_tls_init(const char *cert_file, const char *key_file) {
+#ifdef MS_HAS_DL_TLS
+    static const char *const libs[] = { "libssl.so.3", "libssl.so.1.1", "libssl.so", NULL };
+    memset(&g_tls, 0, sizeof(g_tls));
+    for (int i = 0; libs[i]; i++) {
+        g_tls.handle = dlopen(libs[i], RTLD_LAZY);
+        if (g_tls.handle) break;
+    }
+    if (!g_tls.handle) {
+        fprintf(stderr, "HTTPS error: libssl.so not found (install openssl/libssl3).\n");
+        return -1;
+    }
+    #define MS_LOAD_SYM(name) do { \
+        g_tls.name = dlsym(g_tls.handle, #name); \
+        if (!g_tls.name) { fprintf(stderr, "HTTPS error: missing symbol %s\n", #name); return -1; } \
+    } while (0)
+    MS_LOAD_SYM(TLS_server_method);
+    MS_LOAD_SYM(SSL_CTX_new);
+    MS_LOAD_SYM(SSL_CTX_free);
+    MS_LOAD_SYM(SSL_CTX_use_certificate_chain_file);
+    MS_LOAD_SYM(SSL_CTX_use_PrivateKey_file);
+    MS_LOAD_SYM(SSL_CTX_check_private_key);
+    MS_LOAD_SYM(SSL_new);
+    MS_LOAD_SYM(SSL_free);
+    MS_LOAD_SYM(SSL_set_fd);
+    MS_LOAD_SYM(SSL_accept);
+    MS_LOAD_SYM(SSL_read);
+    MS_LOAD_SYM(SSL_write);
+    MS_LOAD_SYM(SSL_shutdown);
+    #undef MS_LOAD_SYM
+
+    g_tls.ctx = g_tls.SSL_CTX_new(g_tls.TLS_server_method());
+    if (!g_tls.ctx) {
+        fprintf(stderr, "HTTPS error: SSL_CTX_new failed\n");
+        return -1;
+    }
+    if (g_tls.SSL_CTX_use_certificate_chain_file(g_tls.ctx, cert_file) != 1) {
+        fprintf(stderr, "HTTPS error: failed to load certificate '%s'\n", cert_file);
+        return -1;
+    }
+    if (g_tls.SSL_CTX_use_PrivateKey_file(g_tls.ctx, key_file, MS_SSL_FILETYPE_PEM) != 1) {
+        fprintf(stderr, "HTTPS error: failed to load private key '%s'\n", key_file);
+        return -1;
+    }
+    if (g_tls.SSL_CTX_check_private_key(g_tls.ctx) != 1) {
+        fprintf(stderr, "HTTPS error: certificate and private key do not match\n");
+        return -1;
+    }
+    g_tls_enabled = 1;
+    return 0;
+#else
+    (void)cert_file;
+    (void)key_file;
+    fprintf(stderr, "HTTPS (--cert/--key) is not supported in this static build. Use a reverse proxy or dynamic build.\n");
+    return -1;
+#endif
+}
+
+typedef struct {
+    ms_sock_t sock;
+    void     *ssl;
+} ms_conn_t;
 
 typedef struct {
     char   time_str[16];
@@ -255,43 +346,100 @@ static void ms_load_config_file(const char *path) {
         else if (strcmp(k, "streams") == 0) { int n = atoi(v); if (n >= 1 && n <= 32) g_cfg.streams = n; }
         else if (strcmp(k, "duration") == 0) { int n = atoi(v); if (n >= 2 && n <= 60) g_cfg.duration = n; }
         else if (strcmp(k, "chunk") == 0) { int n = atoi(v); if (n >= 4 && n <= 128) g_cfg.dl_chunk_mb = n; }
+        else if (strcmp(k, "cert") == 0 && v[0]) ms_strlcpy(g_cfg.cert_path, v, sizeof(g_cfg.cert_path));
+        else if (strcmp(k, "key") == 0 && v[0]) ms_strlcpy(g_cfg.key_path, v, sizeof(g_cfg.key_path));
     }
     ms_mutex_unlock(&g_lock);
     fclose(f);
 }
 
+static int ms_strcasestr_len(const char *hay, size_t hay_len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (!nlen || nlen > hay_len) return 0;
+    for (size_t i = 0; i + nlen <= hay_len; i++) {
+        if (ms_strncasecmp(hay + i, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+static void ms_strip_uri_to_path(char *raw_url) {
+    char *scheme = strstr(raw_url, "://");
+    if (scheme) {
+        char *slash = strchr(scheme + 3, '/');
+        if (slash) memmove(raw_url, slash, strlen(slash) + 1);
+        else { raw_url[0] = '/'; raw_url[1] = '\0'; }
+    }
+}
+
+static int ms_recv_some(ms_conn_t *conn, void *buf, int len) {
+#ifdef MS_HAS_DL_TLS
+    if (conn->ssl) {
+        int n = g_tls.SSL_read(conn->ssl, buf, len);
+        return n > 0 ? n : 0;
+    }
+#endif
+    for (;;) {
+        int n = (int)recv(conn->sock, (char *)buf, len, 0);
+#ifndef _WIN32
+        if (n < 0 && errno == EINTR) continue;
+#endif
+        return n;
+    }
+}
+
 /* ---------- SOCKET I/O ---------- */
-static int ms_send_all(ms_sock_t sock, const void *buf, size_t len) {
+static int ms_send_all(ms_conn_t *conn, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t rem = len;
     while (rem > 0) {
-#ifdef _WIN32
-        int n = send(sock, (const char *)p, (int)(rem > 1048576 ? 1048576 : rem), 0);
-#else
-        ssize_t n = send(sock, p, rem, MSG_NOSIGNAL);
+#ifdef MS_HAS_DL_TLS
+        if (conn->ssl) {
+            int chunk = rem > 65536 ? 65536 : (int)rem;
+            int n = g_tls.SSL_write(conn->ssl, p, chunk);
+            if (n <= 0) return -1;
+            p += n;
+            rem -= (size_t)n;
+            continue;
+        }
 #endif
+#ifdef _WIN32
+        int n = send(conn->sock, (const char *)p, (int)(rem > 1048576 ? 1048576 : rem), 0);
         if (n <= 0) return -1;
+#else
+        ssize_t n = send(conn->sock, p, rem, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+#endif
         p += n;
         rem -= (size_t)n;
     }
     return 0;
 }
 
-static int ms_send_simple(ms_sock_t sock, int code, const char *reason,
-                          const char *ctype, const void *body, size_t body_len, int keep_alive) {
-    char hdr[512];
+static int ms_send_simple_ex(ms_conn_t *sock, int code, const char *reason,
+                             const char *ctype, const void *body, size_t body_len,
+                             int keep_alive, int head_only) {
+    char hdr[640];
     int hlen = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %llu\r\n"
-        "Cache-Control: no-store\r\n"
+        "Cache-Control: no-store, no-cache, must-revalidate, no-transform\r\n"
+        "Pragma: no-cache\r\n"
+        "X-Accel-Buffering: no\r\n"
         "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Expose-Headers: *\r\n"
         "Connection: %s\r\n\r\n",
         code, reason, ctype, (unsigned long long)body_len,
         keep_alive ? "keep-alive" : "close");
     if (ms_send_all(sock, hdr, (size_t)hlen) < 0) return -1;
-    if (body_len > 0 && ms_send_all(sock, body, body_len) < 0) return -1;
+    if (!head_only && body_len > 0 && ms_send_all(sock, body, body_len) < 0) return -1;
     return 0;
+}
+
+static int ms_send_simple(ms_conn_t *sock, int code, const char *reason,
+                          const char *ctype, const void *body, size_t body_len, int keep_alive) {
+    return ms_send_simple_ex(sock, code, reason, ctype, body, body_len, keep_alive, 0);
 }
 
 static int64_t ms_parse_query_i64(const char *q, const char *key, int64_t defv) {
@@ -333,20 +481,20 @@ static int ms_find_header_end(const uint8_t *buf, int off, int len) {
     return -1;
 }
 
-static int ms_read_byte_buf(ms_sock_t sock, uint8_t *hbuf, int hcap, int *off, int *len) {
+static int ms_read_byte_buf(ms_conn_t *sock, uint8_t *hbuf, int hcap, int *off, int *len) {
     if (*len > 0) {
         int b = hbuf[(*off)++];
         (*len)--;
         return b;
     }
-    int n = (int)recv(sock, (char *)hbuf, hcap, 0);
+    int n = ms_recv_some(sock, hbuf, hcap);
     if (n <= 0) return -1;
     *off = 1;
     *len = n - 1;
     return hbuf[0];
 }
 
-static int64_t ms_drain_chunked(ms_sock_t sock, uint8_t *hbuf, int hcap, int *off, int *len, uint8_t *dbuf) {
+static int64_t ms_drain_chunked(ms_conn_t *sock, uint8_t *hbuf, int hcap, int *off, int *len, uint8_t *dbuf) {
     int64_t total = 0;
     while (!g_stop) {
         char szline[32];
@@ -378,7 +526,7 @@ static int64_t ms_drain_chunked(ms_sock_t sock, uint8_t *hbuf, int hcap, int *of
         }
         while (rem > 0 && !g_stop) {
             int want = (rem > MS_IO_CHUNK) ? MS_IO_CHUNK : (int)rem;
-            int n = (int)recv(sock, (char *)dbuf, want, 0);
+            int n = ms_recv_some(sock, dbuf, want);
             if (n <= 0) return total;
             rem -= n;
             total += n;
@@ -391,27 +539,45 @@ static int64_t ms_drain_chunked(ms_sock_t sock, uint8_t *hbuf, int hcap, int *of
 }
 
 /* ---------- CLIENT HANDLER ---------- */
-static void ms_handle_client_impl(ms_sock_t sock, const char *remote_ip) {
+static void ms_handle_client_impl(ms_sock_t raw_sock, const char *remote_ip) {
     ms_inc_conns();
 
     int one = 1;
     int buf_sz = MS_SOCK_BUF;
-    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
-    setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (const char *)&buf_sz, sizeof(buf_sz));
-    setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (const char *)&buf_sz, sizeof(buf_sz));
+    setsockopt(raw_sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
+    setsockopt(raw_sock, SOL_SOCKET, SO_SNDBUF, (const char *)&buf_sz, sizeof(buf_sz));
+    setsockopt(raw_sock, SOL_SOCKET, SO_RCVBUF, (const char *)&buf_sz, sizeof(buf_sz));
 #ifdef _WIN32
     DWORD tv = 15000;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
+    setsockopt(raw_sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+    setsockopt(raw_sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
 #else
     struct timeval tv;
     tv.tv_sec = 15;
     tv.tv_usec = 0;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(raw_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(raw_sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
 
-    uint8_t hbuf[8192];
+    ms_conn_t conn;
+    conn.sock = raw_sock;
+    conn.ssl = NULL;
+    ms_conn_t *sock = &conn;
+
+#ifdef MS_HAS_DL_TLS
+    if (g_tls_enabled && g_tls.ctx) {
+        void *ssl = g_tls.SSL_new(g_tls.ctx);
+        if (!ssl) goto done;
+        g_tls.SSL_set_fd(ssl, (int)raw_sock);
+        if (g_tls.SSL_accept(ssl) != 1) {
+            g_tls.SSL_free(ssl);
+            goto done;
+        }
+        conn.ssl = ssl;
+    }
+#endif
+
+    uint8_t hbuf[16384];
     uint8_t *dbuf = NULL;
     int hoff = 0, hlen = 0;
 
@@ -425,7 +591,7 @@ static void ms_handle_client_impl(ms_sock_t sock, const char *remote_ip) {
                 hoff = 0;
             }
             if (hlen >= (int)sizeof(hbuf) - 1) goto done;
-            int n = (int)recv(sock, (char *)hbuf + hlen, (int)sizeof(hbuf) - 1 - hlen, 0);
+            int n = ms_recv_some(sock, hbuf + hlen, (int)sizeof(hbuf) - 1 - hlen);
             if (n <= 0) goto done;
             hlen += n;
         }
@@ -437,10 +603,12 @@ static void ms_handle_client_impl(ms_sock_t sock, const char *remote_ip) {
         hlen -= req_hdr_bytes;
 
         /* Parse request line */
-        char method[16] = {0}, raw_url[512] = {0};
-        if (sscanf(hdr_str, "%15s %511s", method, raw_url) < 2) goto done;
+        char method[16] = {0}, raw_url[1024] = {0}, proto[16] = {0};
+        if (sscanf(hdr_str, "%15s %1023s %15s", method, raw_url, proto) < 2) goto done;
+        ms_strip_uri_to_path(raw_url);
+        int is_head = (strcmp(method, "HEAD") == 0);
 
-        char path[256] = {0}, query[256] = {0};
+        char path[512] = {0}, query[512] = {0};
         char *qmark = strchr(raw_url, '?');
         if (qmark) {
             *qmark = '\0';
@@ -450,23 +618,52 @@ static void ms_handle_client_impl(ms_sock_t sock, const char *remote_ip) {
             ms_strlcpy(path, raw_url, sizeof(path));
         }
 
-        /* Parse headers */
+        /* Parse headers (strictly bounded per line!) */
         int64_t content_len = 0;
-        int is_chunked = 0, expect_100 = 0, keep_alive = 1;
+        int is_chunked = 0, expect_100 = 0;
+        int keep_alive = (ms_strncasecmp(proto, "HTTP/1.0", 8) == 0) ? 0 : 1;
+        char real_ip[64];
+        ms_strlcpy(real_ip, remote_ip, sizeof(real_ip));
+        int has_cf_ip = 0, has_real_ip = 0;
+
         char *line = strstr(hdr_str, "\r\n");
         while (line) {
             line += 2;
             char *next = strstr(line, "\r\n");
-            if (ms_strncasecmp(line, "content-length:", 15) == 0) {
+            size_t llen = next ? (size_t)(next - line) : strlen(line);
+            if (llen == 0) break;
+
+            if (llen > 15 && ms_strncasecmp(line, "content-length:", 15) == 0) {
                 content_len = strtoll(line + 15, NULL, 10);
-            } else if (ms_strncasecmp(line, "transfer-encoding:", 18) == 0) {
-                if (strstr(line + 18, "chunked")) is_chunked = 1;
-            } else if (ms_strncasecmp(line, "expect:", 7) == 0) {
-                if (strstr(line + 7, "100-continue")) expect_100 = 1;
-            } else if (ms_strncasecmp(line, "connection:", 11) == 0) {
-                const char *v = line + 11;
-                while (*v == ' ') v++;
-                if (ms_strncasecmp(v, "close", 5) == 0) keep_alive = 0;
+            } else if (llen > 18 && ms_strncasecmp(line, "transfer-encoding:", 18) == 0) {
+                if (ms_strcasestr_len(line + 18, llen - 18, "chunked")) is_chunked = 1;
+            } else if (llen > 7 && ms_strncasecmp(line, "expect:", 7) == 0) {
+                if (ms_strcasestr_len(line + 7, llen - 7, "100-continue")) expect_100 = 1;
+            } else if (llen > 11 && ms_strncasecmp(line, "connection:", 11) == 0) {
+                if (ms_strcasestr_len(line + 11, llen - 11, "close")) keep_alive = 0;
+                else if (ms_strcasestr_len(line + 11, llen - 11, "keep-alive")) keep_alive = 1;
+            } else if (llen > 17 && ms_strncasecmp(line, "cf-connecting-ip:", 17) == 0) {
+                size_t len = llen - 17;
+                char tmp[64];
+                if (len >= sizeof(tmp)) len = sizeof(tmp) - 1;
+                memcpy(tmp, line + 17, len); tmp[len] = '\0'; ms_trim(tmp);
+                if (tmp[0]) { ms_strlcpy(real_ip, tmp, sizeof(real_ip)); has_cf_ip = 1; }
+            } else if (!has_cf_ip && llen > 10 && ms_strncasecmp(line, "x-real-ip:", 10) == 0) {
+                size_t len = llen - 10;
+                char tmp[64];
+                if (len >= sizeof(tmp)) len = sizeof(tmp) - 1;
+                memcpy(tmp, line + 10, len); tmp[len] = '\0'; ms_trim(tmp);
+                if (tmp[0]) { ms_strlcpy(real_ip, tmp, sizeof(real_ip)); has_real_ip = 1; }
+            } else if (!has_cf_ip && !has_real_ip && llen > 16 && ms_strncasecmp(line, "x-forwarded-for:", 16) == 0) {
+                const char *v = line + 16;
+                size_t len = llen - 16;
+                char tmp[128];
+                if (len >= sizeof(tmp)) len = sizeof(tmp) - 1;
+                memcpy(tmp, v, len); tmp[len] = '\0';
+                char *comma = strchr(tmp, ',');
+                if (comma) *comma = '\0';
+                ms_trim(tmp);
+                if (tmp[0]) ms_strlcpy(real_ip, tmp, sizeof(real_ip));
             }
             line = next;
         }
@@ -535,7 +732,7 @@ static void ms_handle_client_impl(ms_sock_t sock, const char *remote_ip) {
                 "\"streams\":%d,\"duration\":%d,\"dlChunkMb\":%d}",
                 MS_VERSION, eplat, eh, eb, port, ep, et, ebadge, eunit,
                 streams, duration, chunk);
-            if (ms_send_simple(sock, 200, "OK", "application/json; charset=utf-8", json, (size_t)jlen, keep_alive) < 0)
+            if (ms_send_simple_ex(sock, 200, "OK", "application/json; charset=utf-8", json, (size_t)jlen, keep_alive, is_head) < 0)
                 goto done;
             if (!keep_alive) goto done;
             continue;
@@ -589,7 +786,7 @@ static void ms_handle_client_impl(ms_sock_t sock, const char *remote_ip) {
                 got += take;
             }
             while (got < want) {
-                int n = (int)recv(sock, body + got, want - got, 0);
+                int n = ms_recv_some(sock, body + got, want - got);
                 if (n <= 0) break;
                 got += n;
             }
@@ -600,7 +797,7 @@ static void ms_handle_client_impl(ms_sock_t sock, const char *remote_ip) {
             time_t now = time(NULL);
             struct tm *lt = localtime(&now);
             if (lt) snprintf(rec.time_str, sizeof(rec.time_str), "%02d:%02d:%02d", lt->tm_hour, lt->tm_min, lt->tm_sec);
-            ms_strlcpy(rec.client_ip, remote_ip, sizeof(rec.client_ip));
+            ms_strlcpy(rec.client_ip, real_ip, sizeof(rec.client_ip));
             rec.dl_mbps = ms_parse_form_double(body, "dl");
             rec.ul_mbps = ms_parse_form_double(body, "ul");
             rec.ping_ms = ms_parse_form_double(body, "ping");
@@ -622,17 +819,20 @@ static void ms_handle_client_impl(ms_sock_t sock, const char *remote_ip) {
             if (sz < 1024) sz = 1024;
             if (sz > MS_MAX_DL_BYTES) sz = MS_MAX_DL_BYTES;
 
-            char hdr[384];
+            char hdr[512];
             int hsz = snprintf(hdr, sizeof(hdr),
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: application/octet-stream\r\n"
                 "Content-Length: %lld\r\n"
-                "Cache-Control: no-store\r\n"
+                "Cache-Control: no-store, no-cache, must-revalidate, no-transform\r\n"
+                "Pragma: no-cache\r\n"
+                "X-Accel-Buffering: no\r\n"
                 "Content-Encoding: identity\r\n"
                 "Access-Control-Allow-Origin: *\r\n"
                 "Connection: %s\r\n\r\n",
                 (long long)sz, keep_alive ? "keep-alive" : "close");
             if (ms_send_all(sock, hdr, (size_t)hsz) < 0) goto done;
+            if (is_head) { if (!keep_alive) goto done; continue; }
 
             int64_t rem = sz;
             size_t off = 0;
@@ -682,7 +882,7 @@ static void ms_handle_client_impl(ms_sock_t sock, const char *remote_ip) {
                 int64_t pending_rx = 0;
                 while (rem > 0 && !g_stop) {
                     int want = (rem > MS_IO_CHUNK) ? MS_IO_CHUNK : (int)rem;
-                    int n = (int)recv(sock, (char *)dbuf, want, 0);
+                    int n = ms_recv_some(sock, dbuf, want);
                     if (n <= 0) {
                         if (pending_rx > 0) ms_add_rx(pending_rx);
                         goto done;
@@ -707,22 +907,22 @@ static void ms_handle_client_impl(ms_sock_t sock, const char *remote_ip) {
         }
 
         if (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0) {
-            if (ms_send_simple(sock, 200, "OK", "text/html; charset=utf-8", ms_asset_index_html, ms_asset_index_html_len, keep_alive) < 0) goto done;
+            if (ms_send_simple_ex(sock, 200, "OK", "text/html; charset=utf-8", ms_asset_index_html, ms_asset_index_html_len, keep_alive, is_head) < 0) goto done;
             if (!keep_alive) goto done;
             continue;
         }
         if (strcmp(path, "/styles.css") == 0) {
-            if (ms_send_simple(sock, 200, "OK", "text/css; charset=utf-8", ms_asset_styles_css, ms_asset_styles_css_len, keep_alive) < 0) goto done;
+            if (ms_send_simple_ex(sock, 200, "OK", "text/css; charset=utf-8", ms_asset_styles_css, ms_asset_styles_css_len, keep_alive, is_head) < 0) goto done;
             if (!keep_alive) goto done;
             continue;
         }
         if (strcmp(path, "/app.js") == 0) {
-            if (ms_send_simple(sock, 200, "OK", "application/javascript; charset=utf-8", ms_asset_app_js, ms_asset_app_js_len, keep_alive) < 0) goto done;
+            if (ms_send_simple_ex(sock, 200, "OK", "application/javascript; charset=utf-8", ms_asset_app_js, ms_asset_app_js_len, keep_alive, is_head) < 0) goto done;
             if (!keep_alive) goto done;
             continue;
         }
         if (strcmp(path, "/favicon.svg") == 0) {
-            if (ms_send_simple(sock, 200, "OK", "image/svg+xml", ms_asset_favicon_svg, ms_asset_favicon_svg_len, keep_alive) < 0) goto done;
+            if (ms_send_simple_ex(sock, 200, "OK", "image/svg+xml", ms_asset_favicon_svg, ms_asset_favicon_svg_len, keep_alive, is_head) < 0) goto done;
             if (!keep_alive) goto done;
             continue;
         }
@@ -738,7 +938,13 @@ static void ms_handle_client_impl(ms_sock_t sock, const char *remote_ip) {
 
 done:
     if (dbuf) free(dbuf);
-    ms_close_sock(sock);
+#ifdef MS_HAS_DL_TLS
+    if (conn.ssl) {
+        g_tls.SSL_shutdown(conn.ssl);
+        g_tls.SSL_free(conn.ssl);
+    }
+#endif
+    ms_close_sock(raw_sock);
     ms_dec_conns();
 }
 
@@ -788,18 +994,39 @@ static void *ms_stats_thread(void *unused) {
     return 0;
 }
 
-/* ---------- LISTENER ---------- */
+/* ---------- LISTENER (Dual-stack IPv4+IPv6 when binding 0.0.0.0 / ::) ---------- */
 static ms_sock_t ms_open_listener(const char *bind_ip, int port) {
+    int want_all = (!bind_ip || !bind_ip[0] || strcmp(bind_ip, "0.0.0.0") == 0 || strcmp(bind_ip, "::") == 0);
+    int one = 1;
+
+    if (want_all) {
+        ms_sock_t s6 = socket(AF_INET6, SOCK_STREAM, 0);
+        if (s6 != MS_INVALID_SOCK) {
+            int zero = 0;
+            setsockopt(s6, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+            if (setsockopt(s6, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&zero, sizeof(zero)) == 0) {
+                struct sockaddr_in6 a6;
+                memset(&a6, 0, sizeof(a6));
+                a6.sin6_family = AF_INET6;
+                a6.sin6_port = htons((uint16_t)port);
+                a6.sin6_addr = in6addr_any;
+                if (bind(s6, (struct sockaddr *)&a6, sizeof(a6)) == 0 && listen(s6, 128) == 0) {
+                    return s6;
+                }
+            }
+            ms_close_sock(s6);
+        }
+    }
+
     ms_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
     if (s == MS_INVALID_SOCK) return MS_INVALID_SOCK;
-    int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
-    if (!bind_ip || !bind_ip[0] || strcmp(bind_ip, "0.0.0.0") == 0) {
+    if (want_all) {
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
     } else if (inet_pton(AF_INET, bind_ip, &addr.sin_addr) != 1) {
         ms_close_sock(s);
@@ -867,7 +1094,7 @@ static void *ms_accept_thread(void *unused) {
         int ready = select((int)g_listen_sock + 1, &rfds, NULL, NULL, &tv);
         if (ready <= 0) continue;
 
-        struct sockaddr_in caddr;
+        struct sockaddr_storage caddr;
         socklen_t clen = sizeof(caddr);
         ms_sock_t cs = accept(g_listen_sock, (struct sockaddr *)&caddr, &clen);
         if (cs == MS_INVALID_SOCK) continue;
@@ -875,8 +1102,18 @@ static void *ms_accept_thread(void *unused) {
         ms_client_arg_t *ca = (ms_client_arg_t *)malloc(sizeof(ms_client_arg_t));
         if (!ca) { ms_close_sock(cs); continue; }
         ca->sock = cs;
-        if (!inet_ntop(AF_INET, &caddr.sin_addr, ca->remote_ip, sizeof(ca->remote_ip)))
-            ms_strlcpy(ca->remote_ip, "unknown", sizeof(ca->remote_ip));
+        ca->remote_ip[0] = '\0';
+        if (caddr.ss_family == AF_INET) {
+            struct sockaddr_in *s4 = (struct sockaddr_in *)&caddr;
+            inet_ntop(AF_INET, &s4->sin_addr, ca->remote_ip, sizeof(ca->remote_ip));
+        } else if (caddr.ss_family == AF_INET6) {
+            struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&caddr;
+            inet_ntop(AF_INET6, &s6->sin6_addr, ca->remote_ip, sizeof(ca->remote_ip));
+            if (strncmp(ca->remote_ip, "::ffff:", 7) == 0) {
+                memmove(ca->remote_ip, ca->remote_ip + 7, strlen(ca->remote_ip + 7) + 1);
+            }
+        }
+        if (!ca->remote_ip[0]) ms_strlcpy(ca->remote_ip, "unknown", sizeof(ca->remote_ip));
 
 #ifdef _WIN32
         HANDLE th = CreateThread(NULL, 0, ms_client_thread, ca, 0, NULL);
@@ -904,6 +1141,7 @@ static void *ms_accept_thread(void *unused) {
 
 /* ---------- INTERACTIVE ANSI TUI ---------- */
 static void ms_print_urls(void) {
+    const char *scheme = g_tls_enabled ? "https" : "http";
 #ifndef _WIN32
     if (strcmp(g_cfg.bind_ip, "0.0.0.0") == 0) {
         struct ifaddrs *ifaddr = NULL;
@@ -915,7 +1153,7 @@ static void ms_print_urls(void) {
                 struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
                 if (inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip))) {
                     if (strncmp(ip, "169.254.", 8) == 0) continue;
-                    printf("    http://%s:%d  (%s)\n", ip, g_cfg.port, ifa->ifa_name);
+                    printf("    %s://%s:%d  (%s)\n", scheme, ip, g_cfg.port, ifa->ifa_name);
                 }
             }
             freeifaddrs(ifaddr);
@@ -923,7 +1161,8 @@ static void ms_print_urls(void) {
         }
     }
 #endif
-    printf("    http://%s:%d\n",
+    printf("    %s://%s:%d\n",
+           scheme,
            strcmp(g_cfg.bind_ip, "0.0.0.0") == 0 ? "127.0.0.1" : g_cfg.bind_ip,
            g_cfg.port);
 }
@@ -1112,6 +1351,8 @@ static void ms_usage(const char *prog) {
         "  --streams <n>          Parallel streams (1-32, default: 8)\n"
         "  --duration <sec>       Phase duration seconds (default: 10)\n"
         "  --chunk <mb>           Download chunk MB (default: 32)\n"
+        "  --cert <file.pem>      SSL/TLS certificate chain (enables HTTPS)\n"
+        "  --key <file.pem>       SSL/TLS private key (enables HTTPS)\n"
         "  --platform <name>      Platform label (default: %s)\n"
         "  --tui                  Interactive terminal UI\n"
         "  -q, --quiet            Minimal stdout logging\n"
@@ -1178,6 +1419,10 @@ int main(int argc, char **argv) {
             g_cfg.duration = atoi(argv[++i]);
         else if (strcmp(a, "--chunk") == 0 && i + 1 < argc)
             g_cfg.dl_chunk_mb = atoi(argv[++i]);
+        else if (strcmp(a, "--cert") == 0 && i + 1 < argc)
+            ms_strlcpy(g_cfg.cert_path, argv[++i], sizeof(g_cfg.cert_path));
+        else if (strcmp(a, "--key") == 0 && i + 1 < argc)
+            ms_strlcpy(g_cfg.key_path, argv[++i], sizeof(g_cfg.key_path));
         else if (strcmp(a, "--platform") == 0 && i + 1 < argc)
             ms_strlcpy(g_cfg.platform, argv[++i], sizeof(g_cfg.platform));
         else if (strcmp(a, "--tui") == 0)
@@ -1187,6 +1432,16 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             ms_usage(argv[0]);
             return 0;
+        }
+    }
+
+    if (g_cfg.cert_path[0] || g_cfg.key_path[0]) {
+        if (!g_cfg.cert_path[0] || !g_cfg.key_path[0]) {
+            fprintf(stderr, "HTTPS error: both --cert and --key are required.\n");
+            return 1;
+        }
+        if (ms_tls_init(g_cfg.cert_path, g_cfg.key_path) != 0) {
+            return 1;
         }
     }
 

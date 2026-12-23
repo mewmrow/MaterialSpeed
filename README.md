@@ -12,10 +12,10 @@ Zero external dependencies · 100% offline · All builds under 300 KB.
 | **Windows** | Pure-C CLI / Interactive TUI | `materialspeed-cli.exe` | ~145 KB |
 | **Linux** | Universal CLI / TUI (`x86_64` + `aarch64` + `armv7`) | `materialspeed-linux` | ~197 KB |
 | **Android** | Material 3 Expressive App (APK v2/v3) | `MaterialSpeed-android.apk` | ~57 KB |
-| **OpenWrt 25.12+** | LuCI + Server (universal `noarch` `.apk`) | `luci-app-materialspeed-1.0.1-r1.apk` | ~281 KB |
-| **OpenWrt 25.12+** | CLI / TUI Server only (universal `noarch` `.apk`) | `materialspeed-1.0.1-r1.apk` | ~277 KB |
-| **OpenWrt 21–24** | LuCI + Server (universal `all` `.ipk`) | `luci-app-materialspeed_1.0.1-1_all.ipk` | ~281 KB |
-| **OpenWrt 21–24** | CLI / TUI Server only (universal `all` `.ipk`) | `materialspeed_1.0.1-1_all.ipk` | ~277 KB |
+| **OpenWrt 25.12+** | LuCI + Server (universal `noarch` `.apk`) | `luci-app-materialspeed-1.0.2-r1.apk` | ~281 KB |
+| **OpenWrt 25.12+** | CLI / TUI Server only (universal `noarch` `.apk`) | `materialspeed-1.0.2-r1.apk` | ~277 KB |
+| **OpenWrt 21–24** | LuCI + Server (universal `all` `.ipk`) | `luci-app-materialspeed_1.0.2-1_all.ipk` | ~281 KB |
+| **OpenWrt 21–24** | CLI / TUI Server only (universal `all` `.ipk`) | `materialspeed_1.0.2-1_all.ipk` | ~277 KB |
 
 ## Features
 
@@ -41,6 +41,9 @@ chmod +x materialspeed-linux
 
 # Or install native binary for your arch to /usr/local/bin/materialspeed
 sudo ./materialspeed-linux --install
+
+# HTTPS (uses system OpenSSL 1.1 / 3.x via dlopen — zero extra binary size)
+./materialspeed-linux -b 0.0.0.0 -p 8989 --cert /etc/letsencrypt/live/domain/fullchain.pem --key /etc/letsencrypt/live/domain/privkey.pem
 ```
 
 ## OpenWrt Installation
@@ -48,17 +51,17 @@ sudo ./materialspeed-linux --install
 ### OpenWrt 25.12+ (`.apk`)
 ```sh
 # LuCI + Server (standalone, single package)
-apk add --allow-untrusted /tmp/luci-app-materialspeed-1.0.1-r1.apk
+apk add --allow-untrusted /tmp/luci-app-materialspeed-1.0.2-r1.apk
 
 # Or CLI / TUI only (no LuCI)
-apk add --allow-untrusted /tmp/materialspeed-1.0.1-r1.apk
+apk add --allow-untrusted /tmp/materialspeed-1.0.2-r1.apk
 ```
 
 ### OpenWrt 21.02 – 24.10 (`.ipk`)
 ```sh
-opkg install /tmp/luci-app-materialspeed_1.0.1-1_all.ipk
+opkg install /tmp/luci-app-materialspeed_1.0.2-1_all.ipk
 # or
-opkg install /tmp/materialspeed_1.0.1-1_all.ipk
+opkg install /tmp/materialspeed_1.0.2-1_all.ipk
 ```
 
 Universal OpenWrt packages bundle static musl binaries for `aarch64` (Filogic / ARM64), `arm`, `mipsel`, and `x86_64`, automatically selecting the matching binary on install and deleting the rest.

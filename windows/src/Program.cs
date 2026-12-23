@@ -12,6 +12,8 @@ namespace MaterialSpeed
             bool headless = false;
             string bindIp = "0.0.0.0";
             int port = 8989;
+            string certPath = null;
+            string certPass = "";
 
             if (args != null)
             {
@@ -25,6 +27,8 @@ namespace MaterialSpeed
                         int p;
                         if (int.TryParse(args[++i], out p)) port = p;
                     }
+                    else if (a == "--cert" && i + 1 < args.Length) certPath = args[++i];
+                    else if ((a == "--key" || a == "--cert-pass") && i + 1 < args.Length) certPass = args[++i];
                 }
             }
 
@@ -32,8 +36,9 @@ namespace MaterialSpeed
             {
                 using (var srv = new SpeedHttpServer())
                 {
+                    if (!string.IsNullOrEmpty(certPath)) srv.SetTlsCertificate(certPath, certPass);
                     srv.Start(bindIp, port);
-                    Console.WriteLine("MaterialSpeed listening on " + bindIp + ":" + port);
+                    Console.WriteLine("MaterialSpeed listening on " + (string.IsNullOrEmpty(certPath) ? "http://" : "https://") + bindIp + ":" + port);
                     var quit = new ManualResetEventSlim(false);
                     Console.CancelKeyPress += (s, e) => { e.Cancel = true; quit.Set(); };
                     quit.Wait();

@@ -109,7 +109,7 @@ case "$ARCH" in
 esac
 
 PAYLOAD_LINE="$(LC_ALL=C awk '/^__MS_PAYLOAD__$/ { print NR + 1; exit 0; }' "$0")"
-CACHE_DIR="${XDG_CACHE_HOME:-/tmp}/materialspeed-1.0.1"
+CACHE_DIR="${XDG_CACHE_HOME:-/tmp}/materialspeed-1.0.2"
 CACHED_BIN="$CACHE_DIR/materialspeed-$BIN"
 
 extract_bin() {

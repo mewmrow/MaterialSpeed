@@ -39,19 +39,19 @@ function Build-Target([string]$target, [string]$outFile, [string[]]$extraFlags) 
     Write-Host ("  -> OK ({0:N1} KB)" -f ((Get-Item $outFile).Length / 1KB))
 }
 
-# Build per-arch static musl binaries into core/build/ (intermediate)
-Build-Target 'aarch64-linux-musl'    (Join-Path $binDir 'materialspeed-aarch64_cortex-a53') @('-DMS_PLATFORM_OPENWRT', '-static', '-lpthread')
-Build-Target 'arm-linux-musleabihf'  (Join-Path $binDir 'materialspeed-arm_cortex-a7')      @('-DMS_PLATFORM_OPENWRT', '-static', '-lpthread')
-Build-Target 'mipsel-linux-musleabi' (Join-Path $binDir 'materialspeed-mipsel_24kc')        @('-DMS_PLATFORM_OPENWRT', '-static', '-lpthread')
-Build-Target 'x86_64-linux-musl'     (Join-Path $binDir 'materialspeed-x86_64')             @('-DMS_PLATFORM_OPENWRT', '-static', '-lpthread')
+# Build per-arch static musl binaries for OpenWrt (zero libc mismatch)
+Build-Target 'aarch64-linux-musl'    (Join-Path $binDir 'materialspeed-aarch64_cortex-a53') @('-DMS_PLATFORM_OPENWRT', '-DMS_NO_TLS', '-static', '-lpthread')
+Build-Target 'arm-linux-musleabihf'  (Join-Path $binDir 'materialspeed-arm_cortex-a7')      @('-DMS_PLATFORM_OPENWRT', '-DMS_NO_TLS', '-static', '-lpthread')
+Build-Target 'mipsel-linux-musleabi' (Join-Path $binDir 'materialspeed-mipsel_24kc')        @('-DMS_PLATFORM_OPENWRT', '-DMS_NO_TLS', '-static', '-lpthread')
+Build-Target 'x86_64-linux-musl'     (Join-Path $binDir 'materialspeed-x86_64')             @('-DMS_PLATFORM_OPENWRT', '-DMS_NO_TLS', '-static', '-lpthread')
 
-# Build Linux static musl binaries (x86_64 + aarch64 + armv7) into core/build/
-Build-Target 'x86_64-linux-musl'     (Join-Path $binDir 'materialspeed-linux-x86_64')      @('-static', '-lpthread')
-Build-Target 'aarch64-linux-musl'    (Join-Path $binDir 'materialspeed-linux-aarch64')     @('-static', '-lpthread')
-Build-Target 'arm-linux-musleabihf'  (Join-Path $binDir 'materialspeed-linux-arm')         @('-static', '-lpthread')
+# Build Linux binaries with runtime OpenSSL dlopen TLS support (--cert / --key)
+Build-Target 'x86_64-linux-gnu.2.17'     (Join-Path $binDir 'materialspeed-linux-x86_64')  @('-ldl', '-lpthread')
+Build-Target 'aarch64-linux-gnu.2.17'    (Join-Path $binDir 'materialspeed-linux-aarch64') @('-ldl', '-lpthread')
+Build-Target 'arm-linux-gnueabihf.2.17'  (Join-Path $binDir 'materialspeed-linux-arm')     @('-ldl', '-lpthread')
 
 # Windows CLI / TUI
-Build-Target 'x86_64-windows-gnu'    (Join-Path $winDist 'materialspeed-cli.exe')           @('-lws2_32')
+Build-Target 'x86_64-windows-gnu'    (Join-Path $winDist 'materialspeed-cli.exe')           @('-DMS_NO_TLS', '-lws2_32')
 
 # Clean old raw binaries from dist/openwrt/ & dist/linux/ so only clean universal packages remain
 Get-ChildItem $owrtDist  -File -ErrorAction SilentlyContinue | Remove-Item -Force

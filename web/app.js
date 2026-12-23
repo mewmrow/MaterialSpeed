@@ -256,10 +256,19 @@
     else if (colorSchemeMql.addListener) colorSchemeMql.addListener(applySystemTheme);
   }
 
+  const BASE_URL = (function () {
+    try { return new URL('.', location.href).href; }
+    catch { return ''; }
+  })();
+
+  function apiUrl(path) {
+    return BASE_URL + path;
+  }
+
   // ---------- SYNC CONFIG, PALETTE & CUSTOM BRANDING FROM SERVER ----------
   async function syncServerConfig() {
     try {
-      const res = await fetch('/api/config?r=' + Math.random(), { cache: 'no-store' });
+      const res = await fetch(apiUrl('api/config?r=' + Math.random()), { cache: 'no-store' });
       if (!res.ok) return;
       const cfg = await res.json();
       if (cfg.palette) document.documentElement.setAttribute('data-palette', cfg.palette);
@@ -326,32 +335,45 @@
     state.sparkPoints = [];
     state.progress = 0;
 
+    let warmOk = 0;
     for (let i = 0; i < 2; i++) {
       if (signal.aborted) return;
-      await fetch(`/api/ping?w=${i}&r=${Math.random()}`, { cache: 'no-store', signal });
+      try {
+        const r = await fetch(apiUrl(`api/ping?w=${i}&r=${Math.random()}`), { cache: 'no-store', signal });
+        if (r.ok) warmOk++;
+      } catch (e) {
+        if (signal.aborted) return;
+      }
     }
 
     const samples = [];
     const count = 16;
     for (let i = 0; i < count; i++) {
       if (signal.aborted) return;
-      const t0 = performance.now();
-      await fetch(`/api/ping?i=${i}&r=${Math.random()}`, { cache: 'no-store', signal });
-      const dt = performance.now() - t0;
-      samples.push(dt);
-      state.progress = (i + 1) / count;
-      liveValue.textContent = dt.toFixed(1);
-      state.results.ping = dt;
-      if (samples.length > 1) {
-        let sum = 0;
-        for (let j = 1; j < samples.length; j++) sum += Math.abs(samples[j] - samples[j - 1]);
-        state.results.jitter = sum / (samples.length - 1);
+      try {
+        const t0 = performance.now();
+        const r = await fetch(apiUrl(`api/ping?i=${i}&r=${Math.random()}`), { cache: 'no-store', signal });
+        if (!r.ok) continue;
+        await r.text();
+        const dt = performance.now() - t0;
+        samples.push(dt);
+        state.progress = (i + 1) / count;
+        liveValue.textContent = dt.toFixed(1);
+        state.results.ping = dt;
+        if (samples.length > 1) {
+          let sum = 0;
+          for (let j = 1; j < samples.length; j++) sum += Math.abs(samples[j] - samples[j - 1]);
+          state.results.jitter = sum / (samples.length - 1);
+        }
+        refreshMetrics();
+      } catch (e) {
+        if (signal.aborted) return;
       }
-      refreshMetrics();
       await sleep(30);
     }
 
     if (signal.aborted || !samples.length) return;
+    if (warmOk === 0 && samples.length === 0) throw new Error('Ping unreachable');
     const sorted = [...samples].sort((a, b) => a - b);
     const keep = Math.max(1, Math.floor(sorted.length * 0.8));
     state.results.ping = sorted.slice(0, keep).reduce((a, b) => a + b, 0) / keep;
@@ -377,8 +399,9 @@
           if (ctrl) try { ctrl.abort(); } catch {}
           return;
         }
-        const { origin, chunkBytes, id } = e.data;
+        const { baseUrl, initialChunkBytes, maxChunkBytes, id } = e.data;
         ctrl = new AbortController();
+        let curChunk = initialChunkBytes;
         let pending = 0;
         let lastPost = performance.now();
         let seq = 0;
@@ -391,27 +414,41 @@
           }
         };
         while (!stopped) {
+          const t0 = performance.now();
+          let got = 0;
           try {
-            const res = await fetch(origin + '/api/download?size=' + chunkBytes + '&s=' + id + '&q=' + (seq++) + '&r=' + Math.random(), {
+            const res = await fetch(baseUrl + 'api/download?size=' + curChunk + '&s=' + id + '&q=' + (seq++) + '&r=' + Math.random(), {
               cache: 'no-store',
               signal: ctrl.signal
             });
             if (!res.ok) throw new Error('HTTP ' + res.status);
-            const reader = res.body.getReader();
-            while (!stopped) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (value) {
-                pending += value.byteLength;
-                flush(false);
+            if (!res.body || !res.body.getReader) {
+              const ab = await res.arrayBuffer();
+              got += ab.byteLength;
+              pending += ab.byteLength;
+            } else {
+              const reader = res.body.getReader();
+              while (!stopped) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value) {
+                  got += value.byteLength;
+                  pending += value.byteLength;
+                  flush(false);
+                }
               }
+              try { await reader.cancel(); } catch {}
             }
             flush(true);
-            try { await reader.cancel(); } catch {}
+            const dt = performance.now() - t0;
+            if (got >= curChunk && dt > 0 && dt < 280 && curChunk < maxChunkBytes) {
+              curChunk = Math.min(maxChunkBytes, curChunk * 2);
+            }
           } catch {
             flush(true);
             if (stopped) break;
-            await new Promise((r) => setTimeout(r, 50));
+            if (curChunk > 4 * 1024 * 1024) curChunk = Math.max(4 * 1024 * 1024, Math.floor(curChunk / 2));
+            await new Promise((r) => setTimeout(r, 80));
           }
         }
         flush(true);
@@ -426,22 +463,28 @@
     const code = `
       let stopped = false;
       let curXhr = null;
-      let ulBlob = null;
-      function makeBlob(totalMb) {
-        if (ulBlob) return ulBlob;
-        const unit = new Uint8Array(4 * 1024 * 1024);
+      const blobCache = {};
+      function makeBlob(sizeBytes) {
+        if (blobCache[sizeBytes]) return blobCache[sizeBytes];
+        const baseSize = Math.min(sizeBytes, 4 * 1024 * 1024);
+        const unit = new Uint8Array(baseSize);
         const seed = new Uint8Array(65536);
         if (self.crypto && crypto.getRandomValues) crypto.getRandomValues(seed);
         else for (let i = 0; i < seed.length; i++) seed[i] = (i * 131 + 17) & 255;
         for (let off = 0; off < unit.byteLength; off += 65536) {
-          unit.set(seed, off);
+          const len = Math.min(65536, unit.byteLength - off);
+          unit.set(seed.subarray(0, len), off);
           unit[off] ^= (off >> 16) & 255;
         }
         const parts = [];
-        const reps = Math.max(1, Math.round(totalMb / 4));
-        for (let i = 0; i < reps; i++) parts.push(unit);
-        ulBlob = new Blob(parts, { type: 'application/octet-stream' });
-        return ulBlob;
+        let rem = sizeBytes;
+        while (rem > 0) {
+          if (rem >= unit.byteLength) { parts.push(unit); rem -= unit.byteLength; }
+          else { parts.push(unit.subarray(0, rem)); rem = 0; }
+        }
+        const blob = new Blob(parts, { type: 'application/octet-stream' });
+        blobCache[sizeBytes] = blob;
+        return blob;
       }
       self.onmessage = (e) => {
         if (e.data === 'stop') {
@@ -449,8 +492,10 @@
           if (curXhr) try { curXhr.abort(); } catch {}
           return;
         }
-        const { origin, blobMb } = e.data;
-        const payload = makeBlob(blobMb);
+        const { baseUrl } = e.data;
+        const sizes = [256 * 1024, 512 * 1024, 1024 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024, 32 * 1024 * 1024];
+        let sizeIdx = 2; // Start at 1 MB (safe for nginx/public proxies), auto-ramp up to 32 MB on fast LAN
+        let maxSizeIdx = sizes.length - 1;
         let pending = 0;
         let lastPost = performance.now();
         const flush = (force) => {
@@ -463,10 +508,12 @@
         };
         const fire = () => {
           if (stopped) { flush(true); return; }
+          const payload = makeBlob(sizes[sizeIdx]);
+          const t0 = performance.now();
           const xhr = new XMLHttpRequest();
           curXhr = xhr;
           let prev = 0;
-          xhr.open('POST', origin + '/api/upload?r=' + Math.random(), true);
+          xhr.open('POST', baseUrl + 'api/upload?r=' + Math.random(), true);
           xhr.setRequestHeader('Content-Type', 'application/octet-stream');
           xhr.upload.onprogress = (ev) => {
             if (stopped) return;
@@ -477,10 +524,29 @@
               flush(false);
             }
           };
-          xhr.onload = () => { flush(true); if (!stopped) fire(); };
-          xhr.onerror = () => { flush(true); if (!stopped) setTimeout(fire, 60); };
+          xhr.onload = () => {
+            if (xhr.status === 413) {
+              // Proxy rejected body size -> cap max size and retry smaller
+              if (sizeIdx > 0) { sizeIdx--; maxSizeIdx = sizeIdx; }
+              pending = 0;
+              if (!stopped) setTimeout(fire, 40);
+              return;
+            }
+            if (xhr.status >= 200 && xhr.status < 300) {
+              flush(true);
+              const dt = performance.now() - t0;
+              if (dt > 0 && dt < 220 && sizeIdx < maxSizeIdx) sizeIdx++;
+            } else {
+              pending = 0;
+            }
+            if (!stopped) fire();
+          };
+          xhr.onerror = () => {
+            pending = 0;
+            if (!stopped) setTimeout(fire, 80);
+          };
           xhr.onabort = () => { flush(true); };
-          try { xhr.send(payload); } catch { if (!stopped) setTimeout(fire, 60); }
+          try { xhr.send(payload); } catch { if (!stopped) setTimeout(fire, 80); }
         };
         fire();
       };
@@ -505,8 +571,8 @@
 
     const durationMs = state.duration * 1000;
     const warmupMs = Math.min(1200, durationMs * 0.16);
-    // Request continuous large streams (min 256 MB) so 10-30 Gbps links never churn HTTP headers
-    const chunkBytes = Math.max(state.dlChunkMb, 256) * 1024 * 1024;
+    const initialChunkBytes = Math.min(state.dlChunkMb, 16) * 1024 * 1024;
+    const maxChunkBytes = Math.max(state.dlChunkMb, 256) * 1024 * 1024;
     const tStart = performance.now();
     let totalBytes = 0;
     let steadyBytes = 0;
@@ -526,7 +592,7 @@
         for (let i = 0; i < state.streams; i++) {
           const w = new Worker(url);
           w.onmessage = (ev) => { if (!ended && typeof ev.data === 'number') totalBytes += ev.data; };
-          w.postMessage({ origin: location.origin, chunkBytes, id: i });
+          w.postMessage({ baseUrl: BASE_URL, initialChunkBytes, maxChunkBytes, id: i });
           state.activeWorkers.push(w);
         }
         usedWorkers = true;
@@ -539,22 +605,36 @@
     if (!usedWorkers) {
       const worker = async (id) => {
         let seq = 0;
+        let curChunk = initialChunkBytes;
         while (!ended && !dlAbort.signal.aborted) {
+          const t0 = performance.now();
+          let got = 0;
           try {
-            const res = await fetch(`/api/download?size=${chunkBytes}&s=${id}&q=${seq++}&r=${Math.random()}`, {
+            const res = await fetch(apiUrl(`api/download?size=${curChunk}&s=${id}&q=${seq++}&r=${Math.random()}`), {
               cache: 'no-store',
               signal: dlAbort.signal
             });
             if (!res.ok) throw new Error('HTTP ' + res.status);
-            const reader = res.body.getReader();
-            while (!ended && !dlAbort.signal.aborted) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (value) totalBytes += value.byteLength;
+            if (!res.body || !res.body.getReader) {
+              const ab = await res.arrayBuffer();
+              got += ab.byteLength;
+              totalBytes += ab.byteLength;
+            } else {
+              const reader = res.body.getReader();
+              while (!ended && !dlAbort.signal.aborted) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value) { got += value.byteLength; totalBytes += value.byteLength; }
+              }
+              try { await reader.cancel(); } catch {}
             }
-            try { await reader.cancel(); } catch {}
+            const dt = performance.now() - t0;
+            if (got >= curChunk && dt > 0 && dt < 280 && curChunk < maxChunkBytes) {
+              curChunk = Math.min(maxChunkBytes, curChunk * 2);
+            }
           } catch {
             if (dlAbort.signal.aborted || ended) break;
+            if (curChunk > 4 * 1024 * 1024) curChunk = Math.max(4 * 1024 * 1024, Math.floor(curChunk / 2));
             await sleep(80);
           }
         }
@@ -616,19 +696,24 @@
     }
   }
 
-  let ulBlobFallback = null;
-  function getUploadBlobFallback() {
-    if (ulBlobFallback) return ulBlobFallback;
-    const buf = new Uint8Array(4 * 1024 * 1024);
+  function getUploadBlobFallback(sizeBytes) {
+    const unitSize = Math.min(sizeBytes, 1024 * 1024);
+    const buf = new Uint8Array(unitSize);
     const seed = new Uint8Array(65536);
     if (window.crypto && crypto.getRandomValues) crypto.getRandomValues(seed);
     else for (let i = 0; i < seed.length; i++) seed[i] = (i * 131 + 17) & 255;
     for (let off = 0; off < buf.byteLength; off += 65536) {
-      buf.set(seed, off);
+      const len = Math.min(65536, buf.byteLength - off);
+      buf.set(seed.subarray(0, len), off);
       buf[off] ^= (off >> 16) & 255;
     }
-    ulBlobFallback = new Blob([buf, buf, buf, buf, buf, buf, buf, buf], { type: 'application/octet-stream' });
-    return ulBlobFallback;
+    const parts = [];
+    let rem = sizeBytes;
+    while (rem > 0) {
+      if (rem >= buf.byteLength) { parts.push(buf); rem -= buf.byteLength; }
+      else { parts.push(buf.subarray(0, rem)); rem = 0; }
+    }
+    return new Blob(parts, { type: 'application/octet-stream' });
   }
 
   async function runUpload(signal) {
@@ -661,7 +746,7 @@
         for (let i = 0; i < count; i++) {
           const w = new Worker(url);
           w.onmessage = (ev) => { if (!ended && typeof ev.data === 'number') totalBytes += ev.data; };
-          w.postMessage({ origin: location.origin, blobMb: 32 });
+          w.postMessage({ baseUrl: BASE_URL });
           state.activeWorkers.push(w);
         }
         usedWorkers = true;
@@ -671,35 +756,46 @@
     }
 
     if (!usedWorkers) {
-      const payload = getUploadBlobFallback();
+      const sizes = [256 * 1024, 512 * 1024, 1024 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024];
       const spawn = () => {
         if (ended || signal.aborted) return;
-        const xhr = new XMLHttpRequest();
-        let prev = 0;
-        state.activeXhrs.push(xhr);
-        xhr.open('POST', `/api/upload?r=${Math.random()}`, true);
-        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-        xhr.upload.onprogress = (e) => {
+        let sizeIdx = 2; // 1 MB start
+        let maxIdx = sizes.length - 1;
+        const sendOne = () => {
           if (ended || signal.aborted) return;
-          const d = e.loaded - prev;
-          if (d > 0) { totalBytes += d; prev = e.loaded; }
+          const payload = getUploadBlobFallback(sizes[sizeIdx]);
+          const t0 = performance.now();
+          const xhr = new XMLHttpRequest();
+          let prev = 0;
+          state.activeXhrs.push(xhr);
+          xhr.open('POST', apiUrl(`api/upload?r=${Math.random()}`), true);
+          xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+          xhr.upload.onprogress = (e) => {
+            if (ended || signal.aborted) return;
+            const d = e.loaded - prev;
+            if (d > 0) { totalBytes += d; prev = e.loaded; }
+          };
+          const remove = () => {
+            const idx = state.activeXhrs.indexOf(xhr);
+            if (idx >= 0) state.activeXhrs.splice(idx, 1);
+          };
+          xhr.onload = () => {
+            remove();
+            if (xhr.status === 413 && sizeIdx > 0) { sizeIdx--; maxIdx = sizeIdx; }
+            else if (xhr.status >= 200 && xhr.status < 300) {
+              const dt = performance.now() - t0;
+              if (dt > 0 && dt < 220 && sizeIdx < maxIdx) sizeIdx++;
+            }
+            if (!ended && !signal.aborted) sendOne();
+          };
+          xhr.onerror = () => {
+            remove();
+            if (!ended && !signal.aborted) setTimeout(sendOne, 80);
+          };
+          xhr.onabort = remove;
+          try { xhr.send(payload); } catch { remove(); if (!ended && !signal.aborted) setTimeout(sendOne, 80); }
         };
-        const done = () => {
-          const idx = state.activeXhrs.indexOf(xhr);
-          if (idx >= 0) state.activeXhrs.splice(idx, 1);
-          if (!ended && !signal.aborted) spawn();
-        };
-        xhr.onload = done;
-        xhr.onerror = () => {
-          const idx = state.activeXhrs.indexOf(xhr);
-          if (idx >= 0) state.activeXhrs.splice(idx, 1);
-          if (!ended && !signal.aborted) setTimeout(spawn, 80);
-        };
-        xhr.onabort = () => {
-          const idx = state.activeXhrs.indexOf(xhr);
-          if (idx >= 0) state.activeXhrs.splice(idx, 1);
-        };
-        try { xhr.send(payload); } catch { done(); }
+        sendOne();
       };
       for (let i = 0; i < count; i++) spawn();
     }
@@ -762,7 +858,7 @@
     try {
       const r = state.results;
       const body = `dl=${(r.dlMbps || 0).toFixed(2)}&ul=${(r.ulMbps || 0).toFixed(2)}&ping=${(r.ping || 0).toFixed(2)}&jitter=${(r.jitter || 0).toFixed(2)}`;
-      await fetch('/api/result', {
+      await fetch(apiUrl('api/result'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body

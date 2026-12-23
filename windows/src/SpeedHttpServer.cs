@@ -5,8 +5,11 @@ using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -126,7 +129,13 @@ namespace MaterialSpeed
 
         private TcpListener _listener;
         private CancellationTokenSource _cts;
+        private X509Certificate2 _tlsCert;
         private int _running;
+
+        public void SetTlsCertificate(string pfxPath, string password)
+        {
+            _tlsCert = string.IsNullOrEmpty(pfxPath) ? null : new X509Certificate2(pfxPath, password ?? "");
+        }
 
         private long _totalTxBytes;
         private long _totalRxBytes;
@@ -223,16 +232,33 @@ namespace MaterialSpeed
         {
             Stop();
 
-            IPAddress addr = string.IsNullOrEmpty(bindIp) || bindIp == "0.0.0.0"
-                ? IPAddress.Any
-                : IPAddress.Parse(bindIp);
-
-            var listener = new TcpListener(addr, port);
-            listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            listener.Start(256);
+            bool wantAll = string.IsNullOrEmpty(bindIp) || bindIp == "0.0.0.0" || bindIp == "::";
+            TcpListener listener = null;
+            if (wantAll)
+            {
+                try
+                {
+                    listener = new TcpListener(IPAddress.IPv6Any, port);
+                    listener.Server.DualMode = true;
+                    listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                    listener.Start(256);
+                }
+                catch
+                {
+                    try { if (listener != null) listener.Stop(); } catch { }
+                    listener = null;
+                }
+            }
+            if (listener == null)
+            {
+                IPAddress addr = wantAll ? IPAddress.Any : IPAddress.Parse(bindIp);
+                listener = new TcpListener(addr, port);
+                listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                listener.Start(256);
+            }
 
             _listener = listener;
-            BindIp = addr.Equals(IPAddress.Any) ? "0.0.0.0" : addr.ToString();
+            BindIp = wantAll ? "0.0.0.0" : bindIp;
             Port = port;
             _cts = new CancellationTokenSource();
             Interlocked.Exchange(ref _running, 1);
@@ -273,7 +299,11 @@ namespace MaterialSpeed
             try
             {
                 var ep = client.Client.RemoteEndPoint as IPEndPoint;
-                if (ep != null) remoteIp = ep.Address.ToString();
+                if (ep != null)
+                {
+                    IPAddress rem = ep.Address.IsIPv4MappedToIPv6 ? ep.Address.MapToIPv4() : ep.Address;
+                    remoteIp = rem.ToString();
+                }
 
                 client.NoDelay = true;
                 client.SendBufferSize = 2 * 1024 * 1024;
@@ -282,8 +312,18 @@ namespace MaterialSpeed
                 client.ReceiveTimeout = 15000;
 
                 using (client)
-                using (NetworkStream stream = client.GetStream())
+                using (NetworkStream rawStream = client.GetStream())
                 {
+                    Stream stream = rawStream;
+                    SslStream sslStream = null;
+                    if (_tlsCert != null)
+                    {
+                        sslStream = new SslStream(rawStream, false);
+                        sslStream.AuthenticateAsServer(_tlsCert, false, SslProtocols.Tls12 | (SslProtocols)12288 /*Tls13*/, false);
+                        stream = sslStream;
+                    }
+                    try
+                    {
                     byte[] headerBuf = new byte[16 * 1024];
                     byte[] discardBuf = null;
                     int bufferedLen = 0;
@@ -323,7 +363,14 @@ namespace MaterialSpeed
                         if (reqParts.Length < 2) return;
 
                         string method = reqParts[0].ToUpperInvariant();
+                        bool isHead = method == "HEAD";
                         string rawUrl = reqParts[1];
+                        int schemeIdx = rawUrl.IndexOf("://", StringComparison.Ordinal);
+                        if (schemeIdx > 0)
+                        {
+                            int slashIdx = rawUrl.IndexOf('/', schemeIdx + 3);
+                            rawUrl = slashIdx >= 0 ? rawUrl.Substring(slashIdx) : "/";
+                        }
                         string path = rawUrl;
                         string query = "";
                         int qIdx = rawUrl.IndexOf('?');
@@ -336,7 +383,9 @@ namespace MaterialSpeed
                         long contentLength = 0;
                         bool isChunked = false;
                         bool expectContinue = false;
-                        bool keepAlive = true;
+                        bool keepAlive = !(reqParts.Length >= 3 && reqParts[2].StartsWith("HTTP/1.0", StringComparison.OrdinalIgnoreCase));
+                        string realIp = remoteIp;
+                        bool hasCfIp = false, hasRealIp = false;
 
                         for (int i = 1; i < lines.Length; i++)
                         {
@@ -347,7 +396,18 @@ namespace MaterialSpeed
                             if (k == "content-length") { long p; if (long.TryParse(v, out p)) contentLength = p; }
                             else if (k == "transfer-encoding" && v.IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0) isChunked = true;
                             else if (k == "expect" && v.IndexOf("100-continue", StringComparison.OrdinalIgnoreCase) >= 0) expectContinue = true;
-                            else if (k == "connection" && v.IndexOf("close", StringComparison.OrdinalIgnoreCase) >= 0) keepAlive = false;
+                            else if (k == "connection")
+                            {
+                                if (v.IndexOf("close", StringComparison.OrdinalIgnoreCase) >= 0) keepAlive = false;
+                                else if (v.IndexOf("keep-alive", StringComparison.OrdinalIgnoreCase) >= 0) keepAlive = true;
+                            }
+                            else if (k == "cf-connecting-ip" && v.Length > 0) { realIp = v; hasCfIp = true; }
+                            else if (!hasCfIp && k == "x-real-ip" && v.Length > 0) { realIp = v; hasRealIp = true; }
+                            else if (!hasCfIp && !hasRealIp && k == "x-forwarded-for" && v.Length > 0)
+                            {
+                                int comma = v.IndexOf(',');
+                                realIp = (comma >= 0 ? v.Substring(0, comma) : v).Trim();
+                            }
                         }
 
                         if (method == "OPTIONS")
@@ -384,7 +444,7 @@ namespace MaterialSpeed
                                 ? ("Windows \u00B7 " + _hostname)
                                 : Config.ServerBadge.Trim();
                             string json = string.Format(
-                                "{{\"name\":\"MaterialSpeed\",\"version\":\"1.0.1\",\"platform\":\"Windows\",\"hostname\":\"{0}\",\"bind\":\"{1}\",\"port\":{2},\"palette\":\"{3}\",\"title\":\"{4}\",\"badge\":\"{5}\",\"defaultUnit\":\"{6}\",\"streams\":{7},\"duration\":{8},\"dlChunkMb\":{9}}}",
+                                "{{\"name\":\"MaterialSpeed\",\"version\":\"1.0.2\",\"platform\":\"Windows\",\"hostname\":\"{0}\",\"bind\":\"{1}\",\"port\":{2},\"palette\":\"{3}\",\"title\":\"{4}\",\"badge\":\"{5}\",\"defaultUnit\":\"{6}\",\"streams\":{7},\"duration\":{8},\"dlChunkMb\":{9}}}",
                                 EscapeJson(_hostname), EscapeJson(BindIp), Port,
                                 EscapeJson(Config.Palette), EscapeJson(title), EscapeJson(badge),
                                 EscapeJson(Config.DefaultUnit),
@@ -418,7 +478,7 @@ namespace MaterialSpeed
                             var rec = new TestResultRecord
                             {
                                 Timestamp = DateTime.Now,
-                                ClientIp = remoteIp,
+                                ClientIp = realIp,
                                 DownloadMbps = ParseFormDouble(form, "dl"),
                                 UploadMbps = ParseFormDouble(form, "ul"),
                                 PingMs = ParseFormDouble(form, "ping"),
@@ -452,13 +512,16 @@ namespace MaterialSpeed
                                 "HTTP/1.1 200 OK\r\n" +
                                 "Content-Type: application/octet-stream\r\n" +
                                 "Content-Length: {0}\r\n" +
-                                "Cache-Control: no-store\r\n" +
+                                "Cache-Control: no-store, no-cache, must-revalidate, no-transform\r\n" +
+                                "Pragma: no-cache\r\n" +
+                                "X-Accel-Buffering: no\r\n" +
                                 "Content-Encoding: identity\r\n" +
                                 "Access-Control-Allow-Origin: *\r\n" +
                                 "Connection: {1}\r\n\r\n",
                                 size, keepAlive ? "keep-alive" : "close");
                             byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr);
                             stream.Write(hdrBytes, 0, hdrBytes.Length);
+                            if (isHead) { if (!keepAlive) return; continue; }
 
                             long rem = size;
                             int off = 0;
@@ -579,6 +642,11 @@ namespace MaterialSpeed
                         SendSimple(stream, 404, "Not Found", "text/plain", Encoding.ASCII.GetBytes("Not Found"), keepAlive);
                         if (!keepAlive) return;
                     }
+                    }
+                    finally
+                    {
+                        if (sslStream != null) { try { sslStream.Dispose(); } catch { } }
+                    }
                 }
             }
             catch { }
@@ -588,7 +656,7 @@ namespace MaterialSpeed
             }
         }
 
-        private static int ReadByteBuffered(NetworkStream stream, byte[] headerBuf, ref int bufferedOff, ref int bufferedLen)
+        private static int ReadByteBuffered(Stream stream, byte[] headerBuf, ref int bufferedOff, ref int bufferedLen)
         {
             if (bufferedLen > 0)
             {
@@ -603,7 +671,7 @@ namespace MaterialSpeed
             return headerBuf[0];
         }
 
-        private long DrainChunked(NetworkStream stream, byte[] headerBuf, ref int bufferedOff, ref int bufferedLen, byte[] discardBuf, CancellationToken token)
+        private long DrainChunked(Stream stream, byte[] headerBuf, ref int bufferedOff, ref int bufferedLen, byte[] discardBuf, CancellationToken token)
         {
             long total = 0;
             while (!token.IsCancellationRequested)
@@ -701,14 +769,17 @@ namespace MaterialSpeed
             return string.IsNullOrEmpty(s) ? "" : s.Replace("\\", "\\\\").Replace("\"", "\\\"");
         }
 
-        private static void SendSimple(NetworkStream stream, int code, string reason, string contentType, byte[] body, bool keepAlive)
+        private static void SendSimple(Stream stream, int code, string reason, string contentType, byte[] body, bool keepAlive)
         {
             string hdr = string.Format(
                 "HTTP/1.1 {0} {1}\r\n" +
                 "Content-Type: {2}\r\n" +
                 "Content-Length: {3}\r\n" +
-                "Cache-Control: no-store\r\n" +
+                "Cache-Control: no-store, no-cache, must-revalidate, no-transform\r\n" +
+                "Pragma: no-cache\r\n" +
+                "X-Accel-Buffering: no\r\n" +
                 "Access-Control-Allow-Origin: *\r\n" +
+                "Access-Control-Expose-Headers: *\r\n" +
                 "Connection: {4}\r\n\r\n",
                 code, reason, contentType, body.Length, keepAlive ? "keep-alive" : "close");
             byte[] hb = Encoding.ASCII.GetBytes(hdr);

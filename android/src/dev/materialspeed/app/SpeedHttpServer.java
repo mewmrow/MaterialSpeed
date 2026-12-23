@@ -167,19 +167,31 @@ public final class SpeedHttpServer {
 
     public synchronized void start(String bind, int listenPort) throws IOException {
         stop();
-        InetAddress addr = (bind == null || bind.isEmpty() || "0.0.0.0".equals(bind))
-            ? InetAddress.getByName("0.0.0.0")
-            : InetAddress.getByName(bind);
-
-        ServerSocket ss = new ServerSocket();
-        ss.setReuseAddress(true);
-        ss.bind(new InetSocketAddress(addr, listenPort), 128);
-        this.serverSocket = ss;
-        this.bindIp = (bind == null || bind.isEmpty()) ? "0.0.0.0" : bind;
+        boolean wantAll = (bind == null || bind.isEmpty() || "0.0.0.0".equals(bind) || "::".equals(bind));
+        ServerSocket ss = null;
+        if (wantAll) {
+            try {
+                ss = new ServerSocket();
+                ss.setReuseAddress(true);
+                ss.bind(new InetSocketAddress(InetAddress.getByName("::"), listenPort), 128);
+            } catch (Exception e) {
+                try { if (ss != null) ss.close(); } catch (IOException ignored) {}
+                ss = null;
+            }
+        }
+        if (ss == null) {
+            InetAddress addr = wantAll ? InetAddress.getByName("0.0.0.0") : InetAddress.getByName(bind);
+            ss = new ServerSocket();
+            ss.setReuseAddress(true);
+            ss.bind(new InetSocketAddress(addr, listenPort), 128);
+        }
+        final ServerSocket activeSs = ss;
+        this.serverSocket = activeSs;
+        this.bindIp = wantAll ? "0.0.0.0" : bind;
         this.port = listenPort;
         running.set(true);
 
-        pool.execute(() -> acceptLoop(ss));
+        pool.execute(() -> acceptLoop(activeSs));
     }
 
     public synchronized void stop() {
@@ -214,7 +226,7 @@ public final class SpeedHttpServer {
             InputStream in = sock.getInputStream();
             OutputStream out = sock.getOutputStream();
 
-            byte[] hbuf = new byte[8192];
+            byte[] hbuf = new byte[16384];
             byte[] dbuf = null;
             int hoff = 0, hlen = 0;
 
@@ -244,13 +256,23 @@ public final class SpeedHttpServer {
                 if (parts.length < 2) return;
 
                 String method = parts[0].toUpperCase(Locale.US);
+                boolean isHead = "HEAD".equals(method);
                 String rawUrl = parts[1];
+                int schemeIdx = rawUrl.indexOf("://");
+                if (schemeIdx > 0) {
+                    int slashIdx = rawUrl.indexOf('/', schemeIdx + 3);
+                    rawUrl = slashIdx >= 0 ? rawUrl.substring(slashIdx) : "/";
+                }
                 String path = rawUrl, query = "";
                 int qi = rawUrl.indexOf('?');
                 if (qi >= 0) { path = rawUrl.substring(0, qi); query = rawUrl.substring(qi + 1); }
 
                 long contentLen = 0;
-                boolean chunked = false, expect100 = false, keepAlive = true;
+                boolean chunked = false, expect100 = false;
+                boolean keepAlive = !(parts.length >= 3 && parts[2].toUpperCase(Locale.US).startsWith("HTTP/1.0"));
+                String realIp = remoteIp;
+                if (realIp.startsWith("::ffff:")) realIp = realIp.substring(7);
+                boolean hasCfIp = false, hasRealIp = false;
                 for (int i = 1; i < lines.length; i++) {
                     int c = lines[i].indexOf(':');
                     if (c <= 0) continue;
@@ -262,8 +284,17 @@ public final class SpeedHttpServer {
                         chunked = true;
                     } else if ("expect".equals(k) && v.toLowerCase(Locale.US).contains("100-continue")) {
                         expect100 = true;
-                    } else if ("connection".equals(k) && v.toLowerCase(Locale.US).contains("close")) {
-                        keepAlive = false;
+                    } else if ("connection".equals(k)) {
+                        String vl = v.toLowerCase(Locale.US);
+                        if (vl.contains("close")) keepAlive = false;
+                        else if (vl.contains("keep-alive")) keepAlive = true;
+                    } else if ("cf-connecting-ip".equals(k) && !v.isEmpty()) {
+                        realIp = v; hasCfIp = true;
+                    } else if (!hasCfIp && "x-real-ip".equals(k) && !v.isEmpty()) {
+                        realIp = v; hasRealIp = true;
+                    } else if (!hasCfIp && !hasRealIp && "x-forwarded-for".equals(k) && !v.isEmpty()) {
+                        int comma = v.indexOf(',');
+                        realIp = (comma >= 0 ? v.substring(0, comma) : v).trim();
                     }
                 }
 
@@ -286,7 +317,7 @@ public final class SpeedHttpServer {
                         ? ("Android \u00B7 " + deviceName)
                         : config.serverBadge.trim();
                     String json = String.format(Locale.US,
-                        "{\"name\":\"MaterialSpeed\",\"version\":\"1.0.1\",\"platform\":\"Android\",\"hostname\":\"%s\",\"bind\":\"%s\",\"port\":%d,\"palette\":\"%s\",\"title\":\"%s\",\"badge\":\"%s\",\"defaultUnit\":\"%s\",\"streams\":%d,\"duration\":%d,\"dlChunkMb\":%d}",
+                        "{\"name\":\"MaterialSpeed\",\"version\":\"1.0.2\",\"platform\":\"Android\",\"hostname\":\"%s\",\"bind\":\"%s\",\"port\":%d,\"palette\":\"%s\",\"title\":\"%s\",\"badge\":\"%s\",\"defaultUnit\":\"%s\",\"streams\":%d,\"duration\":%d,\"dlChunkMb\":%d}",
                         esc(deviceName), esc(bindIp), port, esc(config.palette), esc(title), esc(badge),
                         esc(config.defaultUnit), config.streams, config.duration, config.dlChunkMb);
                     sendSimple(out, 200, "OK", "application/json; charset=utf-8", json.getBytes(StandardCharsets.UTF_8), keepAlive);
@@ -311,7 +342,7 @@ public final class SpeedHttpServer {
                     String form = new String(body, 0, got, StandardCharsets.UTF_8);
                     String nowStr = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
                     addTestRecord(new TestRecord(
-                        nowStr, remoteIp,
+                        nowStr, realIp,
                         parseDouble(form, "dl"), parseDouble(form, "ul"),
                         parseDouble(form, "ping"), parseDouble(form, "jitter")
                     ));
@@ -327,9 +358,10 @@ public final class SpeedHttpServer {
                     if (sz < 1024) sz = 1024;
                     if (sz > MAX_DL) sz = MAX_DL;
                     String hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " + sz +
-                        "\r\nCache-Control: no-store\r\nContent-Encoding: identity\r\nAccess-Control-Allow-Origin: *\r\nConnection: " +
+                        "\r\nCache-Control: no-store, no-cache, must-revalidate, no-transform\r\nPragma: no-cache\r\nX-Accel-Buffering: no\r\nContent-Encoding: identity\r\nAccess-Control-Allow-Origin: *\r\nConnection: " +
                         (keepAlive ? "keep-alive" : "close") + "\r\n\r\n";
                     out.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
+                    if (isHead) { out.flush(); if (!keepAlive) return; continue; }
                     long rem = sz;
                     int off = 0;
                     while (rem > 0 && running.get()) {
@@ -451,7 +483,7 @@ public final class SpeedHttpServer {
 
     private static void sendSimple(OutputStream out, int code, String reason, String ctype, byte[] body, boolean ka) throws IOException {
         String h = "HTTP/1.1 " + code + " " + reason + "\r\nContent-Type: " + ctype +
-            "\r\nContent-Length: " + body.length + "\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: " +
+            "\r\nContent-Length: " + body.length + "\r\nCache-Control: no-store, no-cache, must-revalidate, no-transform\r\nPragma: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: *\r\nConnection: " +
             (ka ? "keep-alive" : "close") + "\r\n\r\n";
         out.write(h.getBytes(StandardCharsets.ISO_8859_1));
         if (body.length > 0) out.write(body);
