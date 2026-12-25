@@ -197,7 +197,11 @@ public final class CustomViews {
         }
 
         public void setText(String url) {
-            matrix = (url == null || url.isEmpty()) ? null : QrEncoder.encode(url);
+            try {
+                matrix = (url == null || url.isEmpty()) ? null : QrEncoder.encode(url);
+            } catch (Throwable ignored) {
+                matrix = null;
+            }
             invalidate();
         }
 

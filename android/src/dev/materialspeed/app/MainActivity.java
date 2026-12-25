@@ -123,7 +123,7 @@ public final class MainActivity extends Activity {
         loadPrefs();
         server.setOnResultListener(() -> handler.post(this::refreshHistory));
 
-        if (Build.VERSION.SDK_INT >= 33) {
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 101);
         }
 
@@ -188,16 +188,22 @@ public final class MainActivity extends Activity {
     }
 
     private void loadPrefs() {
-        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-        paletteKey = p.getString("palette", M3Palette.supportsDynamic() ? "dynamic" : "violet");
-        selectedBindIp = p.getString("bind", "0.0.0.0");
-        server.config.palette = M3Palette.resolve(this, paletteKey, isSystemDark()).closestWebKey();
-        server.config.pageTitle = p.getString("title", "MaterialSpeed");
-        server.config.serverBadge = p.getString("badge", "");
-        server.config.defaultUnit = p.getString("unit", "mbps");
-        server.config.streams = p.getInt("streams", 8);
-        server.config.duration = p.getInt("duration", 10);
-        server.config.dlChunkMb = p.getInt("chunk", 32);
+        try {
+            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+            paletteKey = p.getString("palette", M3Palette.supportsDynamic() ? "dynamic" : "violet");
+            selectedBindIp = p.getString("bind", "0.0.0.0");
+            if (selectedBindIp == null || selectedBindIp.trim().isEmpty()) selectedBindIp = "0.0.0.0";
+            server.config.palette = M3Palette.resolve(this, paletteKey, isSystemDark()).closestWebKey();
+            server.config.pageTitle = p.getString("title", "MaterialSpeed");
+            server.config.serverBadge = p.getString("badge", "");
+            server.config.defaultUnit = p.getString("unit", "mbps");
+            server.config.streams = p.getInt("streams", 8);
+            server.config.duration = p.getInt("duration", 10);
+            server.config.dlChunkMb = p.getInt("chunk", 32);
+        } catch (Throwable ignored) {
+            paletteKey = M3Palette.supportsDynamic() ? "dynamic" : "violet";
+            selectedBindIp = "0.0.0.0";
+        }
     }
 
     private void savePrefs() {
@@ -229,14 +235,25 @@ public final class MainActivity extends Activity {
         i.setAction(SpeedService.ACTION_START);
         i.putExtra(SpeedService.EXTRA_BIND, bind);
         i.putExtra(SpeedService.EXTRA_PORT, port);
-        if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
-        handler.postDelayed(() -> { updateStatusUi(); refreshUrls(); }, 350);
+        try {
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+        } catch (Throwable ignored) {
+            try { startService(i); } catch (Throwable ignored2) {}
+        }
+        handler.postDelayed(() -> {
+            if (server.isRunning()) {
+                selectedBindIp = server.getBindIp();
+                if (bindPickerView != null) bindPickerView.setText(selectedBindIp);
+            }
+            updateStatusUi();
+            refreshUrls();
+        }, 350);
     }
 
     private void stopServer() {
         Intent i = new Intent(this, SpeedService.class);
         i.setAction(SpeedService.ACTION_STOP);
-        startService(i);
+        try { startService(i); } catch (Throwable ignored) { server.stop(); }
         handler.postDelayed(this::updateStatusUi, 200);
     }
 
