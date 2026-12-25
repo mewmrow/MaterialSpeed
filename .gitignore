@@ -1,0 +1,9 @@
+core/build/
+android/build/
+android-host/build/
+*.idsig
+*.obj
+*.pdb
+*.tmp
+.DS_Store
+Thumbs.db
