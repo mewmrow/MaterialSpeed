@@ -1,9 +1,9 @@
 ﻿# Builds universal OpenWrt .ipk (opkg) and .apk (apk-tools v2/v3 with SHA-256 datahash)
 # Produces 4 universal packages:
-#   - materialspeed_1.0.2-1_all.ipk           (CLI/TUI daemon, universal ARM64/ARM/MIPSEL/x86_64)
-#   - luci-app-materialspeed_1.0.2-1_all.ipk  (LuCI Services -> MaterialSpeed, all)
-#   - materialspeed-1.0.2-r1.apk              (CLI/TUI daemon, noarch universal for OpenWrt 25.12)
-#   - luci-app-materialspeed-1.0.2-r1.apk     (LuCI Services -> MaterialSpeed, noarch for OpenWrt 25.12)
+#   - materialspeed_1.0.4-1_all.ipk           (CLI/TUI daemon, universal ARM64/ARM/MIPSEL/x86_64)
+#   - luci-app-materialspeed_1.0.4-1_all.ipk  (LuCI Services -> MaterialSpeed, all)
+#   - materialspeed-1.0.4-r1.apk              (CLI/TUI daemon, noarch universal for OpenWrt 25.12)
+#   - luci-app-materialspeed-1.0.4-r1.apk     (LuCI Services -> MaterialSpeed, noarch for OpenWrt 25.12)
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -312,7 +312,7 @@ $daemonDataIpk.Add((New-ItemEntry './usr/lib/materialspeed/materialspeed-x86_64'
 
 $daemonCtrlText = @"
 Package: materialspeed
-Version: 1.0.2-1
+Version: 1.0.4-1
 Architecture: all
 Maintainer: MaterialSpeed
 Section: net
@@ -326,7 +326,7 @@ $daemonCtrlIpk.Add((New-ItemEntry './conffiles' (Text-LF "/etc/config/materialsp
 $daemonCtrlIpk.Add((New-ItemEntry './postinst'  $daemonPostInst 0x1ED))
 $daemonCtrlIpk.Add((New-ItemEntry './prerm'     $daemonPreRm    0x1ED))
 
-$daemonIpkOut = Join-Path $distDir 'materialspeed_1.0.2-1_all.ipk'
+$daemonIpkOut = Join-Path $distDir 'materialspeed_1.0.4-1_all.ipk'
 [OpenWrtPacker]::WriteIpk($daemonIpkOut, $daemonCtrlIpk, $daemonDataIpk)
 
 # Data items for .apk (bare paths, no leading ./)
@@ -338,9 +338,9 @@ $daemonDataApk.Add((New-ItemEntry 'usr/lib/materialspeed/materialspeed-arm'     
 $daemonDataApk.Add((New-ItemEntry 'usr/lib/materialspeed/materialspeed-mipsel'  $binMips 0x1ED))
 $daemonDataApk.Add((New-ItemEntry 'usr/lib/materialspeed/materialspeed-x86_64'  $binX64 0x1ED))
 
-$daemonApkOut = Join-Path $distDir 'materialspeed-1.0.2-r1.apk'
+$daemonApkOut = Join-Path $distDir 'materialspeed-1.0.4-r1.apk'
 [OpenWrtPacker]::WriteApk(
-    $daemonApkOut, 'materialspeed', '1.0.2-r1',
+    $daemonApkOut, 'materialspeed', '1.0.4-r1',
     'MaterialSpeed local speedtest server (CLI/TUI, universal multi-arch)',
     '', $daemonDataApk, $daemonPostInst, $daemonPreRm)
 
@@ -398,7 +398,7 @@ $luciDataIpk.Add((New-ItemEntry './www/luci-static/resources/view/materialspeed/
 
 $luciCtrlText = @"
 Package: luci-app-materialspeed
-Version: 1.0.2-1
+Version: 1.0.4-1
 Architecture: all
 Maintainer: MaterialSpeed
 Section: luci
@@ -412,7 +412,7 @@ $luciCtrlIpk.Add((New-ItemEntry './conffiles' (Text-LF "/etc/config/materialspee
 $luciCtrlIpk.Add((New-ItemEntry './postinst'  $luciPostInst 0x1ED))
 $luciCtrlIpk.Add((New-ItemEntry './prerm'     $luciPreRm    0x1ED))
 
-$luciIpkOut = Join-Path $distDir 'luci-app-materialspeed_1.0.2-1_all.ipk'
+$luciIpkOut = Join-Path $distDir 'luci-app-materialspeed_1.0.4-1_all.ipk'
 [OpenWrtPacker]::WriteIpk($luciIpkOut, $luciCtrlIpk, $luciDataIpk)
 
 $luciDataApk = New-Object 'System.Collections.Generic.List[TarEntryItem]'
@@ -427,9 +427,9 @@ $luciDataApk.Add((New-ItemEntry 'usr/share/luci/menu.d/luci-app-materialspeed.js
 $luciDataApk.Add((New-ItemEntry 'usr/share/rpcd/acl.d/luci-app-materialspeed.json'  $aclBytes  0x1A4))
 $luciDataApk.Add((New-ItemEntry 'www/luci-static/resources/view/materialspeed/main.js' $viewBytes 0x1A4))
 
-$luciApkOut = Join-Path $distDir 'luci-app-materialspeed-1.0.2-r1.apk'
+$luciApkOut = Join-Path $distDir 'luci-app-materialspeed-1.0.4-r1.apk'
 [OpenWrtPacker]::WriteApk(
-    $luciApkOut, 'luci-app-materialspeed', '1.0.2-r1',
+    $luciApkOut, 'luci-app-materialspeed', '1.0.4-r1',
     'MaterialSpeed server + LuCI panel (Services -> MaterialSpeed, standalone universal)',
     '', $luciDataApk, $luciPostInst, $luciPreRm)
 

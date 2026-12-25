@@ -57,7 +57,7 @@
 
 #include "web_assets.h"
 
-#define MS_VERSION          "1.0.2"
+#define MS_VERSION          "1.0.4"
 #ifdef MS_PLATFORM_OPENWRT
   #define MS_RAND_BUF_SIZE  (1024 * 1024)       /* 1 MB router-friendly buffer */
   #define MS_IO_CHUNK       (128 * 1024)
