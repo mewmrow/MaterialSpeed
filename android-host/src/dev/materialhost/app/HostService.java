@@ -6,6 +6,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -40,9 +41,21 @@ public final class HostService extends Service {
         }
         int port = intent != null ? intent.getIntExtra(EXTRA_PORT, 9000) : 9000;
         ensureChannel();
-        startForeground(11, buildNotification(port));
+        try {
+            Notification n = buildNotification(port);
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(11, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                startForeground(11, n);
+            }
+        } catch (Throwable ignored) {}
         acquireWakeLock();
-        SHARED.start(port);
+        if (!SHARED.start(port)) {
+            releaseWakeLock();
+            try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) {}
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         return START_STICKY;
     }
 
