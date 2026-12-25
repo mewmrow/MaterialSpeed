@@ -127,7 +127,8 @@ public final class MainActivity extends Activity {
             requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 101);
         }
 
-        pal = M3Palette.get(paletteKey, isSystemDark());
+        pal = M3Palette.resolve(this, paletteKey, isSystemDark());
+        server.config.palette = pal.closestWebKey();
         buildUi();
         applyTheme();
 
@@ -148,6 +149,9 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if ("dynamic".equals(paletteKey)) {
+            applyTheme();
+        }
         handler.post(waveTick);
         handler.post(telemetryTick);
         refreshHistory();
@@ -185,9 +189,9 @@ public final class MainActivity extends Activity {
 
     private void loadPrefs() {
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-        paletteKey = p.getString("palette", "violet");
+        paletteKey = p.getString("palette", M3Palette.supportsDynamic() ? "dynamic" : "violet");
         selectedBindIp = p.getString("bind", "0.0.0.0");
-        server.config.palette = paletteKey;
+        server.config.palette = M3Palette.resolve(this, paletteKey, isSystemDark()).closestWebKey();
         server.config.pageTitle = p.getString("title", "MaterialSpeed");
         server.config.serverBadge = p.getString("badge", "");
         server.config.defaultUnit = p.getString("unit", "mbps");
@@ -630,8 +634,12 @@ public final class MainActivity extends Activity {
         prLp.bottomMargin = dp(14);
         pRow.setLayoutParams(prLp);
 
-        String[] keys = {"violet", "blue", "teal", "coral", "green"};
-        String[] names = {"Violet", "Blue", "Teal", "Coral", "Green"};
+        String[] keys = M3Palette.supportsDynamic()
+            ? new String[]{"dynamic", "violet", "blue", "teal", "coral", "green"}
+            : new String[]{"violet", "blue", "teal", "coral", "green"};
+        String[] names = M3Palette.supportsDynamic()
+            ? new String[]{"Auto", "Violet", "Blue", "Teal", "Coral", "Green"}
+            : new String[]{"Violet", "Blue", "Teal", "Coral", "Green"};
         final TextView[] pViews = new TextView[keys.length];
 
         Runnable stylePalettes = () -> {
@@ -646,18 +654,19 @@ public final class MainActivity extends Activity {
             final String k = keys[i];
             TextView tv = new TextView(this);
             tv.setText(names[i]);
-            tv.setTextSize(11.5f);
+            tv.setTextSize(10.5f);
+            tv.setSingleLine(true);
             tv.setTypeface(Typeface.DEFAULT_BOLD);
-            tv.setPadding(dp(10), dp(8), dp(10), dp(8));
+            tv.setPadding(dp(4), dp(8), dp(4), dp(8));
             tv.setGravity(Gravity.CENTER);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i < keys.length - 1) lp.rightMargin = dp(5);
+            if (i < keys.length - 1) lp.rightMargin = dp(4);
             tv.setLayoutParams(lp);
             tv.setOnClickListener(v -> {
                 paletteKey = k;
-                server.config.palette = k;
-                savePrefs();
                 applyTheme();
+                server.config.palette = pal.closestWebKey();
+                savePrefs();
                 sheet.setBackground(roundBg(pal.surfaceHigh, 28));
                 hdr.setTextColor(pal.onSurface);
                 stylePalettes.run();
@@ -889,7 +898,8 @@ public final class MainActivity extends Activity {
 
     private void applyTheme() {
         boolean dark = isSystemDark();
-        pal = M3Palette.get(paletteKey, dark);
+        pal = M3Palette.resolve(this, paletteKey, dark);
+        server.config.palette = pal.closestWebKey();
 
         Window win = getWindow();
         if (win != null) {
